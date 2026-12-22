@@ -8,7 +8,6 @@ interface LoginViewProps {
   schoolName: string;
   adminConfigured: boolean;
   onBack: () => void;
-  onSwitchRole: (role: 'teacher' | 'student' | 'admin') => void;
   onAuthenticated: () => Promise<void>;
 }
 
@@ -17,13 +16,12 @@ export function LoginView({
   schoolName,
   adminConfigured,
   onBack,
-  onSwitchRole,
   onAuthenticated,
 }: LoginViewProps) {
   const [code, setCode] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(role === 'teacher');
+  const [rememberMe, setRememberMe] = useState(role !== 'admin');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -41,9 +39,9 @@ export function LoginView({
 
   const subtitle =
     role === 'teacher'
-      ? 'أدخل رمز المعلم المخصص لك (يبدأ بحرف T) للوصول إلى فصولك ومهامك.'
+      ? 'أدخل رمز المعلم المكوّن من 5 أرقام فقط للوصول إلى فصولك ومهامك.'
       : role === 'student'
-      ? 'أدخل رمز الطالب المخصص لك (يبدأ بحرف S) للوصول إلى اختباراتك وواجباتك وتسميعاتك.'
+      ? 'أدخل رمز الطالب المكوّن من 5 أرقام فقط للوصول إلى اختباراتك وواجباتك وتسميعاتك.'
       : needsAdminSetup
       ? 'لم تُضبط كلمة مرور المدير بعد. اختر كلمة مرور قوية لتأمين لوحة الإدارة وإدارة الرموز.'
       : 'أدخل كلمة مرور مدير المدرسة لإدارة الحسابات والرموز والفصول والتقارير.';
@@ -101,9 +99,9 @@ export function LoginView({
           <ThemeToggleButton />
         </div>
 
-        <div className="flex-1 flex items-center justify-center px-4 sm:px-8 py-10">
+        <div className="flex-1 flex items-center justify-center px-4 sm:px-8 py-6 sm:py-8">
           <div className="w-full max-w-md">
-            <div className="flex items-center gap-3 mb-6">
+            <div className="flex items-center gap-3 mb-5">
               <BrandMark size={38} />
               <div>
                 <p className="text-base font-display font-extrabold text-[#111820] dark:text-[#EDF1F5]">{schoolName}</p>
@@ -111,67 +109,58 @@ export function LoginView({
               </div>
             </div>
 
-            {/* Role switcher segmented control */}
-            <div className="grid grid-cols-3 gap-1 p-1 mb-6 rounded-lg bg-[#E9EDF1] dark:bg-[#18222E]" role="tablist" aria-label="اختيار بوابة الدخول">
-              {(
-                [
-                  { id: 'teacher', label: 'المعلمون', icon: Users },
-                  { id: 'student', label: 'الطلاب', icon: GraduationCap },
-                  { id: 'admin', label: 'الإدارة', icon: Shield },
-                ] as const
-              ).map((tab) => {
-                const Icon = tab.icon;
-                const active = role === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => {
-                      setError(null);
-                      setInfo(null);
-                      setCode('');
-                      setPassword('');
-                      setRememberMe(tab.id === 'teacher');
-                      onSwitchRole(tab.id);
-                    }}
-                    className={`flex items-center justify-center gap-1.5 min-h-[38px] text-xs sm:text-sm font-medium rounded-md transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-white dark:bg-[#121A23] text-[#111820] dark:text-[#EDF1F5] shadow-sm'
-                        : 'text-[#52606D] dark:text-[#93A1B1] hover:text-[#111820] dark:hover:text-[#EDF1F5]'
-                    }`}
-                  >
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span>{tab.label}</span>
-                  </button>
-                );
-              })}
+            {/* Standalone portal indicator */}
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 mb-3 rounded-lg bg-[#0B6B53]/10 dark:bg-[#22A07E]/15 text-[#0B6B53] dark:text-[#22A07E] text-xs font-semibold">
+              {role === 'teacher' ? (
+                <>
+                  <Users className="w-4 h-4 shrink-0" />
+                  <span>بوابة المعلمين</span>
+                </>
+              ) : role === 'student' ? (
+                <>
+                  <GraduationCap className="w-4 h-4 shrink-0" />
+                  <span>بوابة الطلاب</span>
+                </>
+              ) : (
+                <>
+                  <Shield className="w-4 h-4 shrink-0" />
+                  <span>بوابة الإدارة</span>
+                </>
+              )}
             </div>
 
             <h1 className="text-2xl font-display font-bold text-[#111820] dark:text-[#EDF1F5]">{title}</h1>
             <p className="mt-1.5 text-sm leading-relaxed text-[#52606D] dark:text-[#93A1B1]">{subtitle}</p>
 
-            <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+            <form onSubmit={handleSubmit} className="mt-5 space-y-4">
               {error && <Banner type="error" message={error} onClose={() => setError(null)} />}
               {info && <Banner type="info" message={info} onClose={() => setInfo(null)} />}
 
               {role !== 'admin' ? (
                 <Field
-                  label={role === 'teacher' ? 'رمز المعلم' : 'رمز الطالب'}
-                  hint={role === 'teacher' ? 'مثال للصيغة: T-XXXX-XXXX' : 'مثال للصيغة: S-XXXX-XXXX'}
+                  label={role === 'teacher' ? 'رمز المعلم (5 أرقام)' : 'رمز الطالب (5 أرقام)'}
+                  hint="أرقام فقط من 5 خانات — لا تظهر أسماء أصحاب الرموز عند المحاولة، والحساب محمي من المحاولات المتكررة."
                 >
                   <Input
                     type="text"
+                    inputMode="numeric"
+                    maxLength={5}
+                    pattern="[0-9]{5}"
                     value={code}
-                    onChange={(e) => setCode(e.target.value)}
-                    placeholder={role === 'teacher' ? 'T-XXXX-XXXX' : 'S-XXXX-XXXX'}
+                    onChange={(e) => {
+                      const normalized = e.target.value
+                        .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+                        .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+                        .replace(/\D/g, '')
+                        .slice(0, 5);
+                      setCode(normalized);
+                    }}
+                    placeholder="•••••"
                     dir="ltr"
                     autoComplete="one-time-code"
-                    autoCapitalize="characters"
                     spellCheck={false}
                     required
-                    className="font-mono-code text-center tracking-wider text-base"
+                    className="font-mono-code text-center tracking-[0.45em] text-xl font-bold"
                   />
                 </Field>
               ) : (
@@ -212,9 +201,9 @@ export function LoginView({
                   className="mt-0.5 w-4 h-4 accent-[#0B6B53] rounded cursor-pointer"
                 />
                 <span className="text-xs leading-relaxed text-[#52606D] dark:text-[#93A1B1]">
-                  {role === 'teacher'
-                    ? 'تذكرني والبقاء مسجلاً على هذا الجهاز (جلسة آمنة دون حفظ الرمز في المتصفح). ألغِ التحديد إذا كان الجهاز مشتركاً.'
-                    : 'إبقاء الجلسة مفتوحة على هذا الجهاز الشخصي.'}
+                  {role === 'admin'
+                    ? 'إبقاء الجلسة مفتوحة على هذا الجهاز الشخصي.'
+                    : 'تذكرني والبقاء مسجلاً على هذا الجهاز (جلسة آمنة دون حفظ الرمز في المتصفح). ألغِ التحديد إذا كان الجهاز مشتركاً.'}
                 </span>
               </label>
 

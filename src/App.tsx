@@ -15,15 +15,35 @@ import { TeacherPortal } from './components/TeacherPortal';
 import { ThemeProvider } from './components/ThemeContext';
 import type { AuthUser, ClassItem } from './types';
 
+type PortalRole = 'teacher' | 'student' | 'admin';
+
+function readPortalFromHash(): PortalRole | null {
+  if (typeof window === 'undefined') return null;
+  const h = window.location.hash.replace(/^#/, '');
+  if (h === 'teacher' || h === 'student' || h === 'admin') return h;
+  return null;
+}
+
+function setPortalHash(role: PortalRole | null) {
+  if (typeof window === 'undefined') return;
+  const next = role ? `#${role}` : window.location.pathname + window.location.search;
+  window.history.replaceState(null, '', next);
+}
+
 function AppInner() {
   const [initializing, setInitializing] = useState(true);
   const [schoolName, setSchoolName] = useState('متوسطة الجزيرة');
   const [schoolSubtitle, setSchoolSubtitle] = useState('منصة التعليم والاختبارات الإلكترونية');
   const [adminConfigured, setAdminConfigured] = useState(true);
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [loginRole, setLoginRole] = useState<'teacher' | 'student' | 'admin' | null>(null);
+  const [loginRole, setLoginRole] = useState<PortalRole | null>(() => readPortalFromHash());
   const [activeTeacherClass, setActiveTeacherClass] = useState<ClassItem | null>(null);
   const [showClassPicker, setShowClassPicker] = useState(false);
+
+  const selectPortal = useCallback((role: PortalRole | null) => {
+    setLoginRole(role);
+    setPortalHash(role);
+  }, []);
 
   const loadSession = useCallback(async (fromFreshLogin = false) => {
     try {
@@ -38,6 +58,7 @@ function AppInner() {
       if (me.authenticated && me.user) {
         setUser(me.user);
         setLoginRole(null);
+        setPortalHash(null);
         if (me.user.role === 'teacher') {
           const classes = me.user.classes ?? [];
           if (classes.length === 1) {
@@ -86,7 +107,7 @@ function AppInner() {
     setUser(null);
     setActiveTeacherClass(null);
     setShowClassPicker(false);
-    setLoginRole(null);
+    selectPortal(null);
   }
 
   async function handleLogoutAll() {
@@ -98,7 +119,7 @@ function AppInner() {
     setUser(null);
     setActiveTeacherClass(null);
     setShowClassPicker(false);
-    setLoginRole(null);
+    selectPortal(null);
   }
 
   async function handleSelectTeacherClass(classId: string) {
@@ -211,11 +232,11 @@ function AppInner() {
   if (loginRole) {
     return (
       <LoginView
+        key={loginRole}
         role={loginRole}
         schoolName={schoolName}
         adminConfigured={adminConfigured}
-        onBack={() => setLoginRole(null)}
-        onSwitchRole={setLoginRole}
+        onBack={() => selectPortal(null)}
         onAuthenticated={async () => {
           await loadSession(true);
         }}
@@ -227,7 +248,7 @@ function AppInner() {
     <LandingView
       schoolName={schoolName}
       schoolSubtitle={schoolSubtitle}
-      onSelectPortal={(role) => setLoginRole(role)}
+      onSelectPortal={(role) => selectPortal(role)}
     />
   );
 }

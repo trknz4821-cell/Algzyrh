@@ -3,17 +3,66 @@ import crypto from 'node:crypto';
 export type CodeType = 'teacher' | 'student';
 export type QuestionType = 'mcq' | 'true_false' | 'fill_blank' | 'short_answer' | 'essay';
 
-// Unambiguous uppercase alphabet matching the school's issued codes
-const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-
-export function normalizeCode(raw: string): string {
-  return String(raw ?? '')
-    .trim()
-    .toUpperCase()
-    .replace(/[\u200E\u200F\u202A-\u202E\s]+/g, '');
+// Convert Arabic-Indic (٠-٩) and Extended Arabic-Indic / Persian (۰-۹) digits to ASCII (0-9)
+export function toAsciiDigits(input: string): string {
+  return String(input ?? '')
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
 }
 
-export const ALL_CLASSES_SHARED_CODE = '220099AA';
+export function normalizeCode(raw: string): string {
+  return toAsciiDigits(String(raw ?? ''))
+    .replace(/[\u200E\u200F\u202A-\u202E\s-]+/g, '')
+    .trim();
+}
+
+export function isObviouslyWeak5DigitCode(code: string): boolean {
+  if (!/^\d{5}$/.test(code)) return true;
+  // All same digit (e.g. 00000, 11111)
+  if (/^(\d)\1{4}$/.test(code)) return true;
+  // 3+ identical consecutive digits (e.g. 11123, 45556)
+  for (let i = 0; i <= 2; i++) {
+    if (code[i] === code[i + 1] && code[i + 1] === code[i + 2]) return true;
+    const a = Number(code[i]);
+    const b = Number(code[i + 1]);
+    const c = Number(code[i + 2]);
+    // 3+ consecutive ascending or descending digits (e.g. 12345, 98712)
+    if (b === a + 1 && c === b + 1) return true;
+    if (b === a - 1 && c === b - 1) return true;
+  }
+  // Digit appearing 3+ times anywhere
+  const counts: Record<string, number> = {};
+  for (const ch of code) {
+    counts[ch] = (counts[ch] ?? 0) + 1;
+    if (counts[ch] >= 3) return true;
+  }
+  // Repeating 2-digit pattern (e.g. 12129, 45451)
+  if (code[0] === code[2] && code[1] === code[3]) return true;
+  if (code[1] === code[3] && code[2] === code[4]) return true;
+  // Palindrome (e.g. 12321, 48284)
+  if (code[0] === code[4] && code[1] === code[3]) return true;
+  // Double adjacent pairs (e.g. 11223, 44559)
+  if (code[0] === code[1] && code[2] === code[3]) return true;
+  if (code[1] === code[2] && code[3] === code[4]) return true;
+  // Constant step +/-2 (e.g. 13579, 86420)
+  const diffs = [0, 1, 2, 3].map((i) => Number(code[i + 1]) - Number(code[i]));
+  if (diffs.every((d) => d === 2) || diffs.every((d) => d === -2)) return true;
+  return false;
+}
+
+export function isStrong5DigitCode(code: string): boolean {
+  // Range 10000-99999 prevents Excel from stripping leading zeros on import/export
+  if (!/^[1-9]\d{4}$/.test(code)) return false;
+  return !isObviouslyWeak5DigitCode(code);
+}
+
+export function hammingDistance5(a: string, b: string): number {
+  let dist = 0;
+  for (let i = 0; i < 5; i++) {
+    if (a[i] !== b[i]) dist++;
+  }
+  return dist;
+}
 
 export function validateCodeFormat(code: string, expectedType?: CodeType): {
   valid: boolean;
@@ -22,71 +71,79 @@ export function validateCodeFormat(code: string, expectedType?: CodeType): {
   reason?: string;
 } {
   const normalized = normalizeCode(code);
-  if (normalized === ALL_CLASSES_SHARED_CODE) {
-    return { valid: true, type: expectedType ?? 'teacher', normalized };
-  }
-  const match = /^([TS])-[A-Z0-9]{4}-[A-Z0-9]{4}$/.exec(normalized);
-  if (!match) {
+  if (!/^\d{5}$/.test(normalized)) {
     return {
       valid: false,
       type: null,
       normalized,
-      reason: 'صيغة الرمز غير صحيحة. يجب أن تكون مثل T-XXXX-XXXX للمعلم أو S-XXXX-XXXX للطالب.',
+      reason: 'يجب أن يتكون رمز الدخول من 5 أرقام فقط.',
     };
   }
-  const type: CodeType = match[1] === 'T' ? 'teacher' : 'student';
-  if (expectedType && type !== expectedType) {
+  return { valid: true, type: expectedType ?? null, normalized };
+}
+
+export function validateImportCode(code: string): {
+  valid: boolean;
+  normalized: string;
+  reason?: string;
+} {
+  const normalized = normalizeCode(code);
+  if (!/^\d{5}$/.test(normalized)) {
+    return { valid: false, normalized, reason: 'يجب أن يكون الرمز 5 أرقام فقط.' };
+  }
+  if (isObviouslyWeak5DigitCode(normalized)) {
     return {
       valid: false,
-      type,
       normalized,
-      reason:
-        expectedType === 'teacher'
-          ? 'هذا الرمز مخصص لحسابات الطلاب ولا يمكن استخدامه لدخول المعلمين.'
-          : 'هذا الرمز مخصص لحسابات المعلمين ولا يمكن استخدامه لدخول الطلاب.',
+      reason: 'الرمز مرفوض لأنه متسلسل أو مكرر بشكل واضح.',
     };
   }
-  return { valid: true, type, normalized };
+  return { valid: true, normalized };
 }
 
 export function maskAccessCode(code: string): string {
   const norm = normalizeCode(code);
-  if (norm === ALL_CLASSES_SHARED_CODE) return `${norm.slice(0, 4)}••••`;
-  const parts = norm.split('-');
-  if (parts.length !== 3) return '••••-••••';
-  return `${parts[0]}-${parts[1]}-••••`;
-}
-
-function randomChars(length: number): string {
-  const bytes = crypto.randomBytes(length * 2);
-  let out = '';
-  let i = 0;
-  while (out.length < length) {
-    const val = bytes[i % bytes.length];
-    if (val < Math.floor(256 / CODE_ALPHABET.length) * CODE_ALPHABET.length) {
-      out += CODE_ALPHABET[val % CODE_ALPHABET.length];
-    }
-    i++;
-    if (i > length * 10) {
-      out += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
-    }
-  }
-  return out;
+  if (!/^\d{5}$/.test(norm)) return '•••••';
+  return `${norm.slice(0, 2)}•••`;
 }
 
 export function generateUniqueCodes(
-  type: CodeType,
+  _type: CodeType,
   count: number,
-  existingNormalized: Set<string>
+  existingNormalized: Set<string>,
+  enforceMinDistance = true
 ): string[] {
-  const prefix = type === 'teacher' ? 'T' : 'S';
   const generated: string[] = [];
   const safeCount = Math.max(0, Math.min(2000, Math.floor(count)));
+  const poolSnapshot = enforceMinDistance ? Array.from(existingNormalized).filter((c) => /^\d{5}$/.test(c)) : [];
   let attempts = 0;
-  while (generated.length < safeCount && attempts < safeCount * 30 + 100) {
+  const maxAttempts = safeCount * 80 + 500;
+  while (generated.length < safeCount && attempts < maxAttempts) {
     attempts++;
-    const candidate = `${prefix}-${randomChars(4)}-${randomChars(4)}`;
-    if (!existingNormalized.has(candidate)) {
+    const candidate = String(crypto.randomInt(10000, 100000));
+    if (existingNormalized.has(candidate)) continue;
+    if (!isStrong5DigitCode(candidate)) continue;
+    if (enforceMinDistance) {
+      let tooClose = false;
+      for (let i = 0; i < poolSnapshot.length; i++) {
+        if (hammingDistance5(poolSnapshot[i], candidate) < 2) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (tooClose) continue;
+      poolSnapshot.push(candidate);
+    }
+    existingNormalized.add(candidate);
+    generated.push(candidate);
+  }
+  // If pool is very dense and strict distance-2 couldn't finish, fill remaining with strong unique codes
+  if (generated.length < safeCount) {
+    let fallbackAttempts = 0;
+    while (generated.length < safeCount && fallbackAttempts < safeCount * 40 + 500) {
+      fallbackAttempts++;
+      const candidate = String(crypto.randomInt(10000, 100000));
+      if (existingNormalized.has(candidate) || !isStrong5DigitCode(candidate)) continue;
       existingNormalized.add(candidate);
       generated.push(candidate);
     }

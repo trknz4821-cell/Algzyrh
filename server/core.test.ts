@@ -1,59 +1,84 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { INITIAL_STUDENT_CODES, INITIAL_TEACHER_CODES } from './seedCodes';
 import {
-  ALL_CLASSES_SHARED_CODE,
+  INITIAL_ALL_CLASSES_STUDENT_CODE,
+  INITIAL_ALL_CLASSES_TEACHER_CODE,
+  INITIAL_STUDENT_CODES,
+  INITIAL_TEACHER_CODES,
+} from './seedCodes';
+import {
   MAX_STUDENTS_PER_CLASS,
   calculateExamAttemptScores,
   calculateGradeSummary,
   checkClassCapacity,
   generateUniqueCodes,
   gradeObjectiveQuestion,
+  hammingDistance5,
   hasAllowedAudioMime,
+  isObviouslyWeak5DigitCode,
   isPlaceholderAccountName,
+  isStrong5DigitCode,
   maskAccessCode,
+  normalizeCode,
   normalizeExamDurationMinutes,
   normalizeFullName,
   validateCodeFormat,
+  validateImportCode,
   validateTeacherGroupRule,
 } from './core';
 
-test('exact 100 teacher codes and 500 student codes with zero duplicates and correct prefixes', () => {
+test('exact 100 teacher + 500 student (+2 all-classes) strong unique 5-digit numeric codes with Hamming distance >= 2', () => {
   assert.equal(INITIAL_TEACHER_CODES.length, 100, 'Must have exactly 100 teacher codes');
   assert.equal(INITIAL_STUDENT_CODES.length, 500, 'Must have exactly 500 student codes');
 
+  const combined = [
+    ...INITIAL_TEACHER_CODES,
+    ...INITIAL_STUDENT_CODES,
+    INITIAL_ALL_CLASSES_TEACHER_CODE,
+    INITIAL_ALL_CLASSES_STUDENT_CODE,
+  ];
   const allSet = new Set<string>();
-  for (const code of INITIAL_TEACHER_CODES) {
-    const check = validateCodeFormat(code, 'teacher');
-    assert.equal(check.valid, true, `Invalid teacher code: ${code}`);
-    assert.equal(code.startsWith('T-'), true, `Teacher code must start with T-: ${code}`);
+  for (const code of combined) {
+    assert.equal(/^[1-9]\d{4}$/.test(code), true, `Code must be 5 ASCII digits (10000-99999): ${code}`);
+    assert.equal(isStrong5DigitCode(code), true, `Weak or obvious code detected: ${code}`);
     assert.equal(allSet.has(code), false, `Duplicate code found: ${code}`);
     allSet.add(code);
   }
-  for (const code of INITIAL_STUDENT_CODES) {
-    const check = validateCodeFormat(code, 'student');
-    assert.equal(check.valid, true, `Invalid student code: ${code}`);
-    assert.equal(code.startsWith('S-'), true, `Student code must start with S-: ${code}`);
-    assert.equal(allSet.has(code), false, `Duplicate code found across teachers/students: ${code}`);
-    allSet.add(code);
+  assert.equal(allSet.size, 602, 'All 602 codes must be globally unique');
+
+  for (let i = 0; i < combined.length; i++) {
+    for (let j = i + 1; j < combined.length; j++) {
+      assert.ok(
+        hammingDistance5(combined[i], combined[j]) >= 2,
+        `Codes too similar: ${combined[i]} and ${combined[j]}`
+      );
+    }
   }
-  assert.equal(allSet.size, 600, 'Total unique codes must equal 600');
 });
 
-test('prevents cross-role code usage and masks codes properly', () => {
-  const teacherCheckOnStudentLogin = validateCodeFormat(INITIAL_TEACHER_CODES[0], 'student');
-  assert.equal(teacherCheckOnStudentLogin.valid, false);
-  const studentCheckOnTeacherLogin = validateCodeFormat(INITIAL_STUDENT_CODES[0], 'teacher');
-  assert.equal(studentCheckOnTeacherLogin.valid, false);
-  assert.equal(maskAccessCode('T-29Q8-Q76K'), 'T-29Q8-••••');
+test('validates 5-digit codes, normalizes Arabic digits, masks codes, and rejects weak/legacy codes', () => {
+  assert.equal(normalizeCode('٤٨٢٩١'), '48291');
+  assert.equal(normalizeCode(' 48 291 '), '48291');
+  assert.equal(validateCodeFormat('٤٨٢٩١', 'teacher').valid, true);
+  assert.equal(validateCodeFormat('1234', 'student').valid, false);
+  assert.equal(validateCodeFormat('123456', 'student').valid, false);
+  assert.equal(validateCodeFormat('T-29Q8-Q76K', 'teacher').valid, false);
+  assert.equal(validateCodeFormat('220099aa', 'teacher').valid, false);
+  assert.equal(maskAccessCode('48291'), '48•••');
+
+  for (const weak of ['00000', '11111', '12345', '54321', '12121', '48284', '11223', '13579', '48882']) {
+    assert.equal(isObviouslyWeak5DigitCode(weak), true, `Expected weak: ${weak}`);
+    assert.equal(validateImportCode(weak).valid, false, `Expected import reject: ${weak}`);
+  }
+  assert.equal(validateImportCode(INITIAL_TEACHER_CODES[0]).valid, true);
 });
 
-test('generates unique additional codes without colliding with existing codes', () => {
+test('generates unique strong 5-digit additional codes without colliding or being too similar', () => {
   const existing = new Set<string>([...INITIAL_TEACHER_CODES, ...INITIAL_STUDENT_CODES]);
   const added = generateUniqueCodes('student', 25, existing);
   assert.equal(added.length, 25);
   for (const c of added) {
-    assert.equal(validateCodeFormat(c, 'student').valid, true);
+    assert.equal(isStrong5DigitCode(c), true);
   }
   assert.equal(existing.size, 625);
 });
@@ -149,18 +174,5 @@ test('allows 0 exam duration for no time limit and clamps positive values', () =
   assert.equal(normalizeExamDurationMinutes(500), 300);
 });
 
-test('accepts shared all-classes code 220099aa for both teacher and student logins', () => {
-  assert.deepEqual(validateCodeFormat('220099aa', 'teacher'), {
-    valid: true,
-    type: 'teacher',
-    normalized: ALL_CLASSES_SHARED_CODE,
-  });
-  assert.deepEqual(validateCodeFormat(' 220099aa ', 'student'), {
-    valid: true,
-    type: 'student',
-    normalized: ALL_CLASSES_SHARED_CODE,
-  });
-  assert.equal(maskAccessCode('220099aa'), '2200••••');
-});
 
 

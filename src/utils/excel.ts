@@ -1,11 +1,43 @@
 import * as XLSX from 'xlsx';
 
+function toAsciiDigits(input: string): string {
+  return String(input ?? '')
+    .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
+function normalize5DigitCandidate(raw: string): string {
+  return toAsciiDigits(raw).replace(/[\u200E\u200F\u202A-\u202E\s-]+/g, '').trim();
+}
+
 export function exportRowsToExcel(
   filename: string,
   sheetName: string,
   rows: Array<Record<string, string | number | null | undefined>>
 ): void {
   const ws = XLSX.utils.json_to_sheet(rows);
+  // Force code columns to remain text strings so Excel never alters 5-digit codes
+  if (ws['!ref'] && rows.length > 0) {
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    const headers: string[] = [];
+    for (let C = range.s.c; C <= range.e.c; C++) {
+      const hCell = ws[XLSX.utils.encode_cell({ r: 0, c: C })];
+      headers[C] = String(hCell?.v ?? '');
+    }
+    for (let R = 1; R <= range.e.r; R++) {
+      for (let C = range.s.c; C <= range.e.c; C++) {
+        if (headers[C] === 'الرمز' || headers[C] === 'رمز الدخول' || headers[C] === 'code') {
+          const addr = XLSX.utils.encode_cell({ r: R, c: C });
+          const cell = ws[addr];
+          if (cell) {
+            cell.t = 's';
+            cell.v = String(cell.v ?? '');
+            cell.z = '@';
+          }
+        }
+      }
+    }
+  }
   // Mark sheet view RTL for Arabic Excel readability
   ws['!views'] = [{ rightToLeft: true }];
   const wb = XLSX.utils.book_new();
@@ -15,9 +47,16 @@ export function exportRowsToExcel(
   XLSX.writeFile(wb, safeFile);
 }
 
+export function downloadCodesTemplateExcel(): void {
+  exportRowsToExcel('نموذج-استيراد-رموز-الدخول.xlsx', 'رموز الدخول', [
+    { الرمز: '48291', النوع: 'معلم', ملاحظات: 'مثال رمز معلم (5 أرقام)' },
+    { الرمز: '73942', النوع: 'طالب', ملاحظات: 'مثال رمز طالب (5 أرقام)' },
+  ]);
+}
+
 export async function parseExcelFile(file: File): Promise<Array<Record<string, string>>> {
   const buf = await file.arrayBuffer();
-  const wb = XLSX.read(buf, { type: 'array' });
+  const wb = XLSX.read(buf, { type: 'array', raw: false });
   const firstSheet = wb.SheetNames[0];
   if (!firstSheet) return [];
   const ws = wb.Sheets[firstSheet];
@@ -31,18 +70,54 @@ export async function parseExcelFile(file: File): Promise<Array<Record<string, s
   });
 }
 
-export function extractCodesFromRows(rows: Array<Record<string, string>>): Array<{ code: string; notes?: string }> {
-  const out: Array<{ code: string; notes?: string }> = [];
+export interface ImportedCodeRow {
+  code: string;
+  code_type?: 'teacher' | 'student';
+  notes?: string;
+}
+
+function parseCodeType(raw: string | undefined): 'teacher' | 'student' | undefined {
+  const v = String(raw ?? '').trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === 'teacher' || v === 'معلم' || v === 'معلمين' || v === 't') return 'teacher';
+  if (v === 'student' || v === 'طالب' || v === 'طلاب' || v === 's') return 'student';
+  return undefined;
+}
+
+export function extractCodesFromRows(
+  rows: Array<Record<string, string>>,
+  defaultType: 'teacher' | 'student' = 'student'
+): ImportedCodeRow[] {
+  const out: ImportedCodeRow[] = [];
   for (const r of rows) {
     const values = Object.values(r);
-    const hit =
-      r['الرمز'] ||
-      r['رمز الدخول'] ||
-      r['code'] ||
-      r['Code'] ||
-      values.find((v) => /^[TS]-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/.test(v.trim()));
-    if (hit) {
-      out.push({ code: hit.trim(), notes: r['ملاحظات'] || r['notes'] || undefined });
+    const direct =
+      r['الرمز'] || r['رمز الدخول'] || r['code'] || r['Code'] || r['PIN'] || r['pin'] || '';
+    const candidate = direct
+      ? normalize5DigitCandidate(direct)
+      : values.map((v) => normalize5DigitCandidate(v)).find((v) => /^\d{5}$/.test(v)) ?? '';
+    if (candidate && /^\d{5}$/.test(candidate)) {
+      const explicitType = parseCodeType(r['النوع'] || r['type'] || r['الفئة'] || r['role']);
+      out.push({
+        code: candidate,
+        code_type: explicitType ?? defaultType,
+        notes: r['ملاحظات'] || r['notes'] || undefined,
+      });
+    }
+  }
+  return out;
+}
+
+export function parsePastedCodes(
+  text: string,
+  defaultType: 'teacher' | 'student' = 'student'
+): ImportedCodeRow[] {
+  const ascii = toAsciiDigits(text);
+  const tokens = ascii.split(/[\s,،;|\t\r\n]+/).map((s) => s.trim()).filter(Boolean);
+  const out: ImportedCodeRow[] = [];
+  for (const tok of tokens) {
+    if (/^\d{5}$/.test(tok)) {
+      out.push({ code: tok, code_type: defaultType });
     }
   }
   return out;
@@ -68,3 +143,4 @@ export function extractStudentsFromRows(
   }
   return out;
 }
+

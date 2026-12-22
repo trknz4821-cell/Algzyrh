@@ -4,7 +4,6 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   ALL_CLASSES_BATCH_LABEL,
-  ALL_CLASSES_SHARED_CODE,
   ALL_CLASSES_STUDENT_USER_ID,
   ALL_CLASSES_TEACHER_USER_ID,
   MAX_STUDENTS_PER_CLASS,
@@ -12,7 +11,12 @@ import {
   maskAccessCode,
   normalizeCode,
 } from './core';
-import { INITIAL_STUDENT_CODES, INITIAL_TEACHER_CODES } from './seedCodes';
+import {
+  INITIAL_ALL_CLASSES_STUDENT_CODE,
+  INITIAL_ALL_CLASSES_TEACHER_CODE,
+  INITIAL_STUDENT_CODES,
+  INITIAL_TEACHER_CODES,
+} from './seedCodes';
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
@@ -105,6 +109,20 @@ function initSchema() {
 
     CREATE INDEX IF NOT EXISTS idx_access_codes_type_status ON access_codes(code_type, status);
     CREATE INDEX IF NOT EXISTS idx_access_codes_user ON access_codes(assigned_user_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_access_codes_unique_active_user
+      ON access_codes(assigned_user_id)
+      WHERE assigned_user_id IS NOT NULL AND status IN ('assigned', 'active', 'suspended');
+
+    CREATE TABLE IF NOT EXISTS login_lockouts (
+      bucket TEXT NOT NULL,
+      ip_addr TEXT NOT NULL,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      lockout_level INTEGER NOT NULL DEFAULT 0,
+      window_started_at INTEGER NOT NULL DEFAULT 0,
+      locked_until INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (bucket, ip_addr)
+    );
 
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
@@ -504,8 +522,11 @@ function seedCoreData(): void {
     insertSubj.run(s.id, s.name_ar, s.sort_order);
   }
 
-  // 5. Idempotently seed EXACT 100 teacher codes and 500 student codes as 'unassigned'
-  // Zero fake users are created or bound!
+  // 5. One-time safe migration from legacy T-/S- / 220099AA codes to strictly 5-digit numeric codes
+  // while preserving ALL user accounts, classes, subjects, exams, assignments, recitations, and grades.
+  migrateLegacyCodesTo5Digits();
+
+  // 6. Idempotently seed EXACT 100 teacher codes and 500 student codes (5-digit numeric) as 'unassigned'
   const insertCode = db.prepare(
     `INSERT OR IGNORE INTO access_codes
      (id, code_hash, code_enc, code_prefix, code_masked, code_type, status, assigned_user_id, batch_label, created_at, updated_at)
@@ -521,7 +542,7 @@ function seedCoreData(): void {
         `tc-${hash.slice(0, 16)}`,
         hash,
         encryptCode(code),
-        code.slice(0, 6),
+        code.slice(0, 2),
         maskAccessCode(code),
         'teacher',
         'الدفعة الأساسية (100 معلم)',
@@ -536,7 +557,7 @@ function seedCoreData(): void {
         `sc-${hash.slice(0, 16)}`,
         hash,
         encryptCode(code),
-        code.slice(0, 6),
+        code.slice(0, 2),
         maskAccessCode(code),
         'student',
         'الدفعة الأساسية (500 طالب)',
@@ -553,6 +574,126 @@ function seedCoreData(): void {
   partitionInitialUnassignedCodes();
   enforceMaxStudentsPerClassOnPlaceholderSlots();
   ensureAllClassesCodes();
+}
+
+function migrateLegacyCodesTo5Digits(): void {
+  if (getConfig('numeric_5digit_codes_migrated_v1') === '1') return;
+
+  const t = nowIso();
+  const existingCodesCount = (db.prepare(`SELECT COUNT(*) AS c FROM access_codes`).get() as { c: number }).c;
+  if (existingCodesCount === 0) {
+    setConfig('numeric_5digit_codes_migrated_v1', '1');
+    return;
+  }
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    // Capture all existing non-admin users so every account keeps its exact id, name, classes, and history
+    const teachers = db
+      .prepare(
+        `SELECT id, status FROM users
+         WHERE role = 'teacher' AND id != ?
+         ORDER BY id ASC`
+      )
+      .all(ALL_CLASSES_TEACHER_USER_ID) as Array<{ id: string; status: string }>;
+
+    const students = db
+      .prepare(
+        `SELECT id, class_id, status FROM users
+         WHERE role = 'student' AND id != ?
+         ORDER BY class_id ASC, id ASC`
+      )
+      .all(ALL_CLASSES_STUDENT_USER_ID) as Array<{ id: string; class_id: string | null; status: string }>;
+
+    // Clear old legacy access_codes rows (T-XXXX-XXXX / S-XXXX-XXXX / 220099AA)
+    db.prepare(`DELETE FROM access_codes`).run();
+
+    // Revoke non-admin sessions that authenticated with old-format codes (keep admin sessions intact!)
+    db.prepare(`UPDATE sessions SET revoked_at = ? WHERE role IN ('teacher', 'student') AND revoked_at IS NULL`).run(t);
+
+    const insertCode = db.prepare(
+      `INSERT INTO access_codes
+       (id, code_hash, code_enc, code_prefix, code_masked, code_type, status, assigned_user_id, batch_label, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    const tcGroups = new Map<string, number>();
+    const groupRows = db
+      .prepare(
+        `SELECT tc.teacher_id, MIN(c.group_num) AS g
+         FROM teacher_classes tc
+         JOIN classes c ON c.id = tc.class_id
+         GROUP BY tc.teacher_id`
+      )
+      .all() as Array<{ teacher_id: string; g: number }>;
+    for (const r of groupRows) tcGroups.set(r.teacher_id, r.g);
+
+    const g1Teachers = teachers.filter((u) => tcGroups.get(u.id) === 1 || u.id.startsWith('t-slot-1-'));
+    const g2Teachers = teachers.filter((u) => !g1Teachers.some((x) => x.id === u.id));
+    const orderedTeachers = [...g1Teachers.slice(0, 50), ...g2Teachers.slice(0, 50)];
+    const overflowTeachers = [...g1Teachers.slice(50), ...g2Teachers.slice(50)];
+    const finalTeacherList = [...orderedTeachers, ...overflowTeachers];
+
+    INITIAL_TEACHER_CODES.forEach((raw, idx) => {
+      const code = normalizeCode(raw);
+      const hash = hashCodeForLookup(code);
+      const user = finalTeacherList[idx];
+      const groupNum = user ? tcGroups.get(user.id) ?? (idx < 50 ? 1 : 2) : idx < 50 ? 1 : 2;
+      const batchLabel =
+        groupNum === 1 ? 'المجموعة الأولى (الصف 1 · 2 · 3)' : 'المجموعة الثانية (الصف 4 · 5 · 6)';
+      const status = user ? (user.status === 'active' ? 'active' : 'suspended') : 'unassigned';
+      insertCode.run(
+        `tc-${hash.slice(0, 16)}`,
+        hash,
+        encryptCode(code),
+        code.slice(0, 2),
+        maskAccessCode(code),
+        'teacher',
+        status,
+        user ? user.id : null,
+        user ? batchLabel : 'الدفعة الأساسية (100 معلم)',
+        t,
+        t
+      );
+    });
+
+    const classNameMap = new Map<string, string>();
+    const classRows = db.prepare(`SELECT id, name_ar FROM classes`).all() as Array<{ id: string; name_ar: string }>;
+    for (const c of classRows) classNameMap.set(c.id, c.name_ar);
+
+    INITIAL_STUDENT_CODES.forEach((raw, idx) => {
+      const code = normalizeCode(raw);
+      const hash = hashCodeForLookup(code);
+      const user = students[idx];
+      const batchLabel = user
+        ? (user.class_id && classNameMap.get(user.class_id)) || 'الدفعة الأساسية (500 طالب)'
+        : 'احتياطي غير مخصص';
+      const status = user ? (user.status === 'active' ? 'active' : 'suspended') : 'unassigned';
+      insertCode.run(
+        `sc-${hash.slice(0, 16)}`,
+        hash,
+        encryptCode(code),
+        code.slice(0, 2),
+        maskAccessCode(code),
+        'student',
+        status,
+        user ? user.id : null,
+        batchLabel,
+        t,
+        t
+      );
+    });
+
+    db.prepare(
+      `INSERT INTO app_config (key, value, updated_at) VALUES ('numeric_5digit_codes_migrated_v1', '1', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).run(t);
+
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
 }
 
 // Divides the initial 100 teacher codes into Group 1 (50 codes -> classes 1,2,3) and Group 2 (50 codes -> classes 4,5,6),
@@ -748,7 +889,7 @@ function enforceMaxStudentsPerClassOnPlaceholderSlots(): void {
 }
 
 // Ensures exactly one active teacher code and one active student code exist with access to ALL 6 classes (1..6).
-// Never modifies the existing 100 teacher codes, 500 student codes, or any user accounts.
+// Each uses its OWN distinct strong 5-digit numeric code (no shared/duplicate codes across roles).
 function ensureAllClassesCodes(): void {
   const t = nowIso();
   const allClasses = db.prepare(`SELECT id FROM classes ORDER BY sort_order ASC`).all() as Array<{ id: string }>;
@@ -756,12 +897,17 @@ function ensureAllClassesCodes(): void {
     id: string;
   }>;
 
-  const sharedCode = normalizeCode(ALL_CLASSES_SHARED_CODE);
-  const teacherHash = hashCodeForLookup(sharedCode);
-  const studentHash = hashCodeForLookup(`student:${sharedCode}`);
-  const sharedEnc = encryptCode(sharedCode);
-  const sharedPrefix = sharedCode.slice(0, 6);
-  const sharedMasked = maskAccessCode(sharedCode);
+  const teacherCode = normalizeCode(INITIAL_ALL_CLASSES_TEACHER_CODE);
+  const teacherHash = hashCodeForLookup(teacherCode);
+  const teacherEnc = encryptCode(teacherCode);
+  const teacherPrefix = teacherCode.slice(0, 2);
+  const teacherMasked = maskAccessCode(teacherCode);
+
+  const studentCode = normalizeCode(INITIAL_ALL_CLASSES_STUDENT_CODE);
+  const studentHash = hashCodeForLookup(studentCode);
+  const studentEnc = encryptCode(studentCode);
+  const studentPrefix = studentCode.slice(0, 2);
+  const studentMasked = maskAccessCode(studentCode);
 
   db.exec('BEGIN IMMEDIATE;');
   try {
@@ -785,17 +931,17 @@ function ensureAllClassesCodes(): void {
         `UPDATE access_codes
          SET code_hash = ?, code_enc = ?, code_prefix = ?, code_masked = ?, batch_label = ?, updated_at = ?
          WHERE id = ?`
-      ).run(teacherHash, sharedEnc, sharedPrefix, sharedMasked, ALL_CLASSES_BATCH_LABEL, t, existingTeacherCode.id);
+      ).run(teacherHash, teacherEnc, teacherPrefix, teacherMasked, ALL_CLASSES_BATCH_LABEL, t, existingTeacherCode.id);
     } else {
       db.prepare(
-        `INSERT INTO access_codes (id, code_hash, code_enc, code_prefix, code_masked, code_type, status, assigned_user_id, batch_label, notes, created_at, updated_at)
+        `INSERT OR IGNORE INTO access_codes (id, code_hash, code_enc, code_prefix, code_masked, code_type, status, assigned_user_id, batch_label, notes, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'teacher', 'active', ?, ?, 'all_classes', ?, ?)`
       ).run(
         `tc-all-${teacherHash.slice(0, 12)}`,
         teacherHash,
-        sharedEnc,
-        sharedPrefix,
-        sharedMasked,
+        teacherEnc,
+        teacherPrefix,
+        teacherMasked,
         ALL_CLASSES_TEACHER_USER_ID,
         ALL_CLASSES_BATCH_LABEL,
         t,
@@ -817,17 +963,17 @@ function ensureAllClassesCodes(): void {
         `UPDATE access_codes
          SET code_hash = ?, code_enc = ?, code_prefix = ?, code_masked = ?, batch_label = ?, updated_at = ?
          WHERE id = ?`
-      ).run(studentHash, sharedEnc, sharedPrefix, sharedMasked, ALL_CLASSES_BATCH_LABEL, t, existingStudentCode.id);
+      ).run(studentHash, studentEnc, studentPrefix, studentMasked, ALL_CLASSES_BATCH_LABEL, t, existingStudentCode.id);
     } else {
       db.prepare(
-        `INSERT INTO access_codes (id, code_hash, code_enc, code_prefix, code_masked, code_type, status, assigned_user_id, batch_label, notes, created_at, updated_at)
+        `INSERT OR IGNORE INTO access_codes (id, code_hash, code_enc, code_prefix, code_masked, code_type, status, assigned_user_id, batch_label, notes, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'student', 'active', ?, ?, 'all_classes', ?, ?)`
       ).run(
         `sc-all-${studentHash.slice(0, 12)}`,
         studentHash,
-        sharedEnc,
-        sharedPrefix,
-        sharedMasked,
+        studentEnc,
+        studentPrefix,
+        studentMasked,
         ALL_CLASSES_STUDENT_USER_ID,
         ALL_CLASSES_BATCH_LABEL,
         t,

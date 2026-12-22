@@ -222,20 +222,124 @@ export function requireRole(...roles: Array<'admin' | 'teacher' | 'student'>) {
   };
 }
 
-// Simple in-memory login rate limiter (per IP) to prevent brute-force guessing of codes/passwords
-const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+// Simple in-memory rate limiter for general endpoints
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+export function getClientIp(req: Request): string {
+  return (
+    String(req.headers['x-forwarded-for'] ?? req.socket?.remoteAddress ?? 'local')
+      .split(',')[0]
+      .trim()
+      .slice(0, 64) || 'local'
+  );
+}
 
 export function checkRateLimit(req: Request, bucket: string, maxAttempts = 25, windowMs = 60_000): boolean {
-  const ip = String(req.headers['x-forwarded-for'] ?? req.socket?.remoteAddress ?? 'local')
-    .split(',')[0]
-    .trim();
+  const ip = getClientIp(req);
   const key = `${bucket}:${ip}`;
   const now = Date.now();
-  const entry = loginAttempts.get(key);
+  const entry = rateBuckets.get(key);
   if (!entry || entry.resetAt < now) {
-    loginAttempts.set(key, { count: 1, resetAt: now + windowMs });
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
   entry.count += 1;
   return entry.count <= maxAttempts;
 }
+
+// SQLite-persisted progressive brute-force lockout (survives restarts, slows 5-digit PIN guessing)
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOCKOUT_DURATIONS_MS = [15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000];
+
+export function checkLoginLockout(
+  req: Request,
+  bucket: string
+): { locked: boolean; retryAfterSec: number; remainingMinutes: number } {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const row = db
+    .prepare(`SELECT failed_count, lockout_level, window_started_at, locked_until FROM login_lockouts WHERE bucket = ? AND ip_addr = ?`)
+    .get(bucket, ip) as
+    | { failed_count: number; lockout_level: number; window_started_at: number; locked_until: number }
+    | undefined;
+
+  if (row && row.locked_until > now) {
+    const retryAfterSec = Math.ceil((row.locked_until - now) / 1000);
+    return {
+      locked: true,
+      retryAfterSec,
+      remainingMinutes: Math.max(1, Math.ceil(retryAfterSec / 60)),
+    };
+  }
+  return { locked: false, retryAfterSec: 0, remainingMinutes: 0 };
+}
+
+export function recordLoginFailure(
+  req: Request,
+  bucket: string
+): { locked: boolean; remainingAttempts: number; remainingMinutes: number } {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const row = db
+    .prepare(`SELECT failed_count, lockout_level, window_started_at, locked_until FROM login_lockouts WHERE bucket = ? AND ip_addr = ?`)
+    .get(bucket, ip) as
+    | { failed_count: number; lockout_level: number; window_started_at: number; locked_until: number }
+    | undefined;
+
+  let failedCount = 1;
+  let lockoutLevel = row?.lockout_level ?? 0;
+  let windowStartedAt = now;
+  let lockedUntil = 0;
+
+  if (row && now - row.window_started_at < LOGIN_WINDOW_MS) {
+    failedCount = row.failed_count + 1;
+    windowStartedAt = row.window_started_at;
+  } else if (row && row.locked_until > 0 && now - row.locked_until > 2 * 60 * 60 * 1000) {
+    // Decay escalation level after 2 hours of quiet
+    lockoutLevel = 0;
+  }
+
+  if (failedCount >= LOGIN_MAX_FAILS) {
+    const duration = LOCKOUT_DURATIONS_MS[Math.min(lockoutLevel, LOCKOUT_DURATIONS_MS.length - 1)];
+    lockedUntil = now + duration;
+    lockoutLevel += 1;
+    failedCount = 0;
+    windowStartedAt = now;
+  }
+
+  db.prepare(
+    `INSERT INTO login_lockouts (bucket, ip_addr, failed_count, lockout_level, window_started_at, locked_until, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(bucket, ip_addr) DO UPDATE SET
+       failed_count = excluded.failed_count,
+       lockout_level = excluded.lockout_level,
+       window_started_at = excluded.window_started_at,
+       locked_until = excluded.locked_until,
+       updated_at = excluded.updated_at`
+  ).run(bucket, ip, failedCount, lockoutLevel, windowStartedAt, lockedUntil, nowIso());
+
+  if (lockedUntil > now) {
+    return {
+      locked: true,
+      remainingAttempts: 0,
+      remainingMinutes: Math.max(1, Math.ceil((lockedUntil - now) / 60_000)),
+    };
+  }
+  return {
+    locked: false,
+    remainingAttempts: Math.max(0, LOGIN_MAX_FAILS - failedCount),
+    remainingMinutes: 0,
+  };
+}
+
+export function clearLoginFailures(req: Request, bucket: string): void {
+  const ip = getClientIp(req);
+  db.prepare(`DELETE FROM login_lockouts WHERE bucket = ? AND ip_addr = ?`).run(bucket, ip);
+}
+
+export function delayLoginFailure(): Promise<void> {
+  const ms = 140 + crypto.randomInt(120);
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+

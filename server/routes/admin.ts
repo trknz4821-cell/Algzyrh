@@ -12,7 +12,7 @@ import {
   generateUniqueCodes,
   maskAccessCode,
   normalizeCode,
-  validateCodeFormat,
+  validateImportCode,
   validateTeacherGroupRule,
 } from '../core';
 import {
@@ -329,7 +329,7 @@ adminRouter.post('/codes/generate', (req: AuthedRequest, res) => {
         `${codeType === 'teacher' ? 'tc' : 'sc'}-${hash.slice(0, 16)}`,
         hash,
         encryptCode(code),
-        code.slice(0, 6),
+        code.slice(0, 2),
         maskAccessCode(code),
         codeType,
         batchLabel,
@@ -357,7 +357,9 @@ adminRouter.post('/codes/generate', (req: AuthedRequest, res) => {
 
 adminRouter.post('/codes/import', (req: AuthedRequest, res) => {
   const rows = Array.isArray(req.body?.codes) ? req.body.codes : [];
-  const batchLabel = String(req.body?.batchLabel ?? 'استيراد Excel').trim();
+  const batchLabel = String(req.body?.batchLabel ?? 'استيراد رموز (5 أرقام)').trim();
+  const defaultTypeRaw = String(req.body?.defaultType ?? 'student');
+  const defaultType: CodeType = defaultTypeRaw === 'teacher' ? 'teacher' : 'student';
 
   if (rows.length === 0) {
     res.status(400).json({ error: 'لا توجد رموز صالحة للاستيراد.' });
@@ -380,20 +382,31 @@ adminRouter.post('/codes/import', (req: AuthedRequest, res) => {
     for (const rawEntry of rows.slice(0, 5000)) {
       const rawCode = typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.code ?? '');
       const notes = typeof rawEntry === 'object' && rawEntry?.notes ? String(rawEntry.notes).slice(0, 200) : null;
-      const check = validateCodeFormat(rawCode);
-      if (!check.valid || !check.type) {
+      const entryTypeRaw =
+        typeof rawEntry === 'object' && rawEntry?.code_type
+          ? String(rawEntry.code_type).trim().toLowerCase()
+          : '';
+      const resolvedType: CodeType =
+        entryTypeRaw === 'teacher' || entryTypeRaw === 'معلم' || entryTypeRaw === 't'
+          ? 'teacher'
+          : entryTypeRaw === 'student' || entryTypeRaw === 'طالب' || entryTypeRaw === 's'
+          ? 'student'
+          : defaultType;
+
+      const check = validateImportCode(rawCode);
+      if (!check.valid) {
         invalid++;
-        if (errors.length < 10) errors.push(`رمز غير صالح: ${rawCode}`);
+        if (errors.length < 10) errors.push(`${rawCode}: ${check.reason ?? 'رمز غير صالح'}`);
         continue;
       }
       const hash = hashCodeForLookup(check.normalized);
       const info = insert.run(
-        `${check.type === 'teacher' ? 'tc' : 'sc'}-${hash.slice(0, 16)}`,
+        `${resolvedType === 'teacher' ? 'tc' : 'sc'}-${hash.slice(0, 16)}`,
         hash,
         encryptCode(check.normalized),
-        check.normalized.slice(0, 6),
+        check.normalized.slice(0, 2),
         maskAccessCode(check.normalized),
-        check.type,
+        resolvedType,
         batchLabel,
         notes,
         t,
@@ -412,12 +425,43 @@ adminRouter.post('/codes/import', (req: AuthedRequest, res) => {
     actorUserId: req.user!.id,
     actorName: req.user!.full_name,
     actorRole: 'admin',
-    action: 'استيراد رموز من ملف Excel',
+    action: 'استيراد رموز دخول رقمية (5 خانات)',
     targetType: 'access_codes',
-    details: { added, skippedDuplicates, invalid, batchLabel },
+    details: { added, skippedDuplicates, invalid, defaultType, batchLabel },
   });
 
   res.json({ added, skippedDuplicates, invalid, errors });
+});
+
+adminRouter.get('/lockouts', (_req, res) => {
+  const now = Date.now();
+  const rows = db
+    .prepare(
+      `SELECT bucket, ip_addr, failed_count, lockout_level, locked_until, updated_at
+       FROM login_lockouts
+       WHERE locked_until > ? OR failed_count > 0
+       ORDER BY locked_until DESC, updated_at DESC`
+    )
+    .all(now);
+  res.json({ items: rows });
+});
+
+adminRouter.delete('/lockouts', (req: AuthedRequest, res) => {
+  const bucket = req.query.bucket ? String(req.query.bucket) : null;
+  const ip = req.query.ip ? String(req.query.ip) : null;
+  if (bucket && ip) {
+    db.prepare(`DELETE FROM login_lockouts WHERE bucket = ? AND ip_addr = ?`).run(bucket, ip);
+  } else {
+    db.prepare(`DELETE FROM login_lockouts`).run();
+  }
+  logAudit({
+    actorUserId: req.user!.id,
+    actorName: req.user!.full_name,
+    actorRole: 'admin',
+    action: 'رفع حظر محاولات الدخول المؤقت',
+    targetType: 'auth',
+  });
+  res.json({ ok: true });
 });
 
 adminRouter.patch('/codes/:id/status', (req: AuthedRequest, res) => {
@@ -486,6 +530,12 @@ adminRouter.post('/codes/:id/assign', (req: AuthedRequest, res) => {
     res.status(400).json({ error: 'هذا الرمز ملغى ولا يمكن إعادة تخصيصه.' });
     return;
   }
+  if (codeRow.assigned_user_id && codeRow.assigned_user_id !== userId) {
+    res.status(409).json({
+      error: 'هذا الرمز مربوط بحساب آخر بالفعل. يرجى فك ربطه أو استخدام رمز غير مخصص لمنع تداخل الحسابات.',
+    });
+    return;
+  }
 
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
     | { id: string; role: string; full_name: string; status: string }
@@ -498,8 +548,8 @@ adminRouter.post('/codes/:id/assign', (req: AuthedRequest, res) => {
     res.status(400).json({
       error:
         codeRow.code_type === 'teacher'
-          ? 'رموز المعلمين (T) مخصصة للمعلمين فقط ولا يمكن ربطها بطالب.'
-          : 'رموز الطلاب (S) مخصصة للطلاب فقط ولا يمكن ربطها بمعلم.',
+          ? 'هذا الرمز مخصص للمعلمين فقط ولا يمكن ربطه بطالب.'
+          : 'هذا الرمز مخصص للطلاب فقط ولا يمكن ربطه بمعلم.',
     });
     return;
   }
@@ -594,7 +644,7 @@ adminRouter.post('/codes/reissue', (req: AuthedRequest, res) => {
         id,
         hash,
         encryptCode(fresh),
-        fresh.slice(0, 6),
+        fresh.slice(0, 2),
         maskAccessCode(fresh),
         user.role,
         user.status === 'active' ? 'active' : 'assigned',

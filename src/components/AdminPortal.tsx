@@ -3,6 +3,7 @@ import {
   Activity,
   BookOpen,
   ClipboardList,
+  Copy,
   Download,
   FileSpreadsheet,
   GraduationCap,
@@ -29,10 +30,12 @@ import type {
   TeacherRecord,
 } from '../types';
 import {
+  downloadCodesTemplateExcel,
   exportRowsToExcel,
   extractCodesFromRows,
   extractStudentsFromRows,
   parseExcelFile,
+  parsePastedCodes,
 } from '../utils/excel';
 import { PortalShell, type NavItem } from './PortalShell';
 import { PrintCardsModal } from './PrintCardsModal';
@@ -133,6 +136,13 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
   // Modals
   const [genModalOpen, setGenModalOpen] = useState(false);
   const [genForm, setGenForm] = useState({ codeType: 'student' as 'teacher' | 'student', count: 20, batchLabel: '' });
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importDefaultType, setImportDefaultType] = useState<'teacher' | 'student'>('student');
+  const [importPasteText, setImportPasteText] = useState('');
+  const [importBatchLabel, setImportBatchLabel] = useState('');
+  const [importErrors, setImportErrors] = useState<string[]>([]);
+  const [importSubmitting, setImportSubmitting] = useState(false);
+  const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
   const [assignModalCode, setAssignModalCode] = useState<AccessCodeRecord | null>(null);
   const [assignUserId, setAssignUserId] = useState('');
   const [assignLoading, setAssignLoading] = useState(false);
@@ -407,24 +417,116 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setImportErrors([]);
+    setImportSubmitting(true);
     try {
       const rows = await parseExcelFile(file);
-      const extracted = extractCodesFromRows(rows);
+      const extracted = extractCodesFromRows(rows, importDefaultType);
       if (extracted.length === 0) {
-        setBanner({ type: 'error', message: 'لم يتم العثور على رموز صالحة بصيغة T-XXXX-XXXX أو S-XXXX-XXXX في الملف.' });
+        setImportErrors(['لم يتم العثور على رموز رقمية صالحة من 5 خانات في الملف.']);
         return;
       }
-      const res = await apiRequest<{ added: number; skippedDuplicates: number; invalid: number }>(
+      const res = await apiRequest<{ added: number; skippedDuplicates: number; invalid: number; errors?: string[] }>(
         '/api/admin/codes/import',
-        { method: 'POST', body: JSON.stringify({ codes: extracted, batchLabel: `استيراد: ${file.name}` }) }
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            codes: extracted,
+            defaultType: importDefaultType,
+            batchLabel: importBatchLabel.trim() || `استيراد: ${file.name}`,
+          }),
+        }
       );
+      if (res.errors && res.errors.length > 0) setImportErrors(res.errors);
       setBanner({
-        type: 'success',
-        message: `تم استيراد ${res.added} رمز جديد (تجاهل ${res.skippedDuplicates} مكرر، ${res.invalid} غير صالح).`,
+        type: res.added > 0 ? 'success' : 'info',
+        message: `تم استيراد ${res.added} رمز جديد (تجاهل ${res.skippedDuplicates} مكرر، ${res.invalid} غير صالح/ضعيف).`,
       });
+      if (res.added > 0 && res.invalid === 0) setImportModalOpen(false);
       loadCodes();
     } catch (err) {
       showError(err);
+    } finally {
+      setImportSubmitting(false);
+    }
+  }
+
+  async function handleImportPastedCodes(e: FormEvent) {
+    e.preventDefault();
+    setImportErrors([]);
+    const extracted = parsePastedCodes(importPasteText, importDefaultType);
+    if (extracted.length === 0) {
+      setImportErrors(['لم يتم العثور على رموز مكونة من 5 أرقام. الصق كل رمز في سطر أو افصل بينها بفواصل.']);
+      return;
+    }
+    setImportSubmitting(true);
+    try {
+      const res = await apiRequest<{ added: number; skippedDuplicates: number; invalid: number; errors?: string[] }>(
+        '/api/admin/codes/import',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            codes: extracted,
+            defaultType: importDefaultType,
+            batchLabel: importBatchLabel.trim() || 'استيراد مباشر (لصق)',
+          }),
+        }
+      );
+      if (res.errors && res.errors.length > 0) setImportErrors(res.errors);
+      setBanner({
+        type: res.added > 0 ? 'success' : 'info',
+        message: `تم استيراد ${res.added} رمز جديد (تجاهل ${res.skippedDuplicates} مكرر، ${res.invalid} غير صالح/ضعيف).`,
+      });
+      if (res.added > 0) {
+        setImportPasteText('');
+        if (res.invalid === 0) setImportModalOpen(false);
+      }
+      loadCodes();
+    } catch (err) {
+      showError(err);
+    } finally {
+      setImportSubmitting(false);
+    }
+  }
+
+  async function handlePrintFilteredCodes() {
+    try {
+      const res = await apiRequest<{ items: AccessCodeRecord[] }>(
+        `/api/admin/codes?type=${codeTypeFilter}&status=${codeStatusFilter}&group=${codeGroupFilter}&search=${encodeURIComponent(codeSearch)}&reveal=1`
+      );
+      setPrintState({
+        open: true,
+        title: `قائمة رموز الدخول (${res.items.length} رمز)`,
+        reportSubtitle: 'رموز دخول رقمية من 5 خانات — للاستخدام الإداري السري فقط',
+        reportHeaders: ['رمز الدخول', 'النوع', 'الحالة', 'المستخدم', 'الفصول / المجموعة'],
+        reportRows: res.items.map((c) => [
+          c.code,
+          c.code_type === 'teacher' ? 'معلم' : 'طالب',
+          c.status === 'active'
+            ? 'نشط'
+            : c.status === 'unassigned'
+            ? 'غير مخصص'
+            : c.status === 'assigned'
+            ? 'مخصص'
+            : c.status === 'suspended'
+            ? 'موقوف'
+            : 'ملغى',
+          c.user_name ?? 'غير مربوط',
+          c.assigned_classes_label ?? c.user_class_name ?? c.batch_label,
+        ]),
+      });
+    } catch (err) {
+      showError(err);
+    }
+  }
+
+  async function handleCopyCode(id: string, code: string) {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCodeId(id);
+      window.setTimeout(() => setCopiedCodeId((curr) => (curr === id ? null : curr)), 1600);
+    } catch {
+      setBanner({ type: 'info', message: `الرمز: ${code}` });
     }
   }
 
@@ -706,9 +808,9 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
           <div className="space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div>
-                <h2 className="text-xl font-display font-bold">إدارة رموز الدخول</h2>
+                <h2 className="text-xl font-display font-bold">إدارة رموز الدخول (5 أرقام)</h2>
                 <p className="text-xs text-[#52606D] dark:text-[#93A1B1] mt-1 tabular-nums">
-                  رموز المعلمين (T): {codeCounts.teacherTotal} ({codeCounts.teacherUnassigned} غير مخصص) · رموز الطلاب (S): {codeCounts.studentTotal} ({codeCounts.studentUnassigned} غير مخصص)
+                  رموز المعلمين: {codeCounts.teacherTotal} ({codeCounts.teacherUnassigned} غير مخصص) · رموز الطلاب: {codeCounts.studentTotal} ({codeCounts.studentUnassigned} غير مخصص)
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -716,14 +818,23 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
                   <Plus className="w-4 h-4" />
                   <span>توليد رموز</span>
                 </Button>
-                <label className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 text-sm font-medium rounded-lg border border-[#DCE2E8] dark:border-[#23303F] bg-white dark:bg-[#121A23] hover:bg-[#EFF2F5] dark:hover:bg-[#18222E] cursor-pointer whitespace-nowrap">
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setImportErrors([]);
+                    setImportModalOpen(true);
+                  }}
+                >
                   <Upload className="w-4 h-4" />
-                  <span>استيراد Excel</span>
-                  <input type="file" accept=".xlsx,.xls,.csv" onChange={handleImportCodesExcel} className="hidden" />
-                </label>
+                  <span>استيراد رموز</span>
+                </Button>
                 <Button variant="secondary" onClick={handleExportCodesExcel}>
                   <FileSpreadsheet className="w-4 h-4" />
                   <span>تصدير Excel</span>
+                </Button>
+                <Button variant="secondary" onClick={handlePrintFilteredCodes}>
+                  <Printer className="w-4 h-4" />
+                  <span>طباعة الكل</span>
                 </Button>
               </div>
             </div>
@@ -752,8 +863,8 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
                   }}
                 >
                   <option value="all">الكل</option>
-                  <option value="teacher">معلمون (T)</option>
-                  <option value="student">طلاب (S)</option>
+                  <option value="teacher">معلمون</option>
+                  <option value="student">طلاب</option>
                 </Select>
               </div>
               <div className="sm:col-span-4">
@@ -815,7 +926,22 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
                   <tbody className="divide-y divide-[#EEF1F5] dark:divide-[#1E2A38]">
                     {codes.map((c) => (
                       <tr key={c.id} className="hover:bg-[#F9FAFB] dark:hover:bg-[#16202B]">
-                        <td className="py-3 px-4 font-mono-code font-medium whitespace-nowrap">{c.code}</td>
+                        <td className="py-3 px-4 font-mono-code font-semibold tracking-wider whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            <span>{c.code}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyCode(c.id, c.code)}
+                              title="نسخ الرمز"
+                              className="text-[#7A8794] hover:text-[#0B6B53] dark:hover:text-[#34D399] transition-colors cursor-pointer"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </button>
+                            {copiedCodeId === c.id && (
+                              <span className="text-[11px] font-sans text-[#0B6B53] dark:text-[#34D399]">تم النسخ</span>
+                            )}
+                          </div>
+                        </td>
                         <td className="py-3 px-4 text-[#52606D] dark:text-[#93A1B1]">
                           {c.code_type === 'teacher' ? 'معلم' : 'طالب'}
                         </td>
@@ -838,13 +964,22 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
                         </td>
                         <td className="py-3 px-4">
                           <div className="flex flex-wrap items-center gap-2 text-xs">
-                            {c.status !== 'revoked' && (
+                            {c.status !== 'revoked' && !c.assigned_user_id && (
                               <button
                                 type="button"
                                 onClick={() => handleOpenAssign(c)}
                                 className="text-[#0B6B53] dark:text-[#34D399] font-medium hover:underline cursor-pointer"
                               >
-                                {c.user_name ? 'إعادة ربط' : 'تخصيص'}
+                                تخصيص
+                              </button>
+                            )}
+                            {c.status !== 'revoked' && c.assigned_user_id && (
+                              <button
+                                type="button"
+                                onClick={() => handleCodeStatus(c.id, 'unassigned')}
+                                className="text-[#52606D] dark:text-[#93A1B1] font-medium hover:underline cursor-pointer"
+                              >
+                                فك الربط
                               </button>
                             )}
                             {c.status === 'active' && (
@@ -1599,15 +1734,15 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
       </PortalShell>
 
       {/* Generate Codes Modal */}
-      <Modal open={genModalOpen} title="توليد رموز دخول إضافية" onClose={() => setGenModalOpen(false)}>
+      <Modal open={genModalOpen} title="توليد رموز دخول إضافية (5 أرقام)" onClose={() => setGenModalOpen(false)}>
         <form onSubmit={handleGenerateCodes} className="space-y-4">
           <Field label="نوع الرموز">
             <Select
               value={genForm.codeType}
               onChange={(e) => setGenForm({ ...genForm, codeType: e.target.value as 'teacher' | 'student' })}
             >
-              <option value="student">رموز طلاب (S-)</option>
-              <option value="teacher">رموز معلمين (T-)</option>
+              <option value="student">رموز طلاب</option>
+              <option value="teacher">رموز معلمين</option>
             </Select>
           </Field>
           <Field label="العدد المطلوب">
@@ -1632,6 +1767,94 @@ export function AdminPortal({ user, schoolName, onLogout, onSchoolNameChange }: 
             <Button type="submit">توليد وحفظ في قاعدة البيانات</Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Import Codes Modal (Excel + Direct Paste) */}
+      <Modal
+        open={importModalOpen}
+        title="استيراد رموز دخول رقمية (5 خانات)"
+        onClose={() => setImportModalOpen(false)}
+      >
+        <div className="space-y-5">
+          <Banner
+            type="info"
+            message="يُقبل كل رمز مكوّن من 5 أرقام فقط مع منع التكرار أو الأرقام المتسلسلة والمتشابهة تلقائياً."
+          />
+
+          {importErrors.length > 0 && (
+            <div className="p-3 rounded-lg bg-[#FDF2F2] dark:bg-[#2A1416] border border-[#F5C6C6] dark:border-[#5C2327] text-xs text-[#991B1B] dark:text-[#FCA5A5] space-y-1">
+              {importErrors.map((errMsg, idx) => (
+                <p key={idx}>• {errMsg}</p>
+              ))}
+            </div>
+          )}
+
+          <div className="grid sm:grid-cols-2 gap-3">
+            <Field label="النوع الافتراضي للرموز المستوردة">
+              <Select
+                value={importDefaultType}
+                onChange={(e) => setImportDefaultType(e.target.value as 'teacher' | 'student')}
+              >
+                <option value="student">رموز طلاب</option>
+                <option value="teacher">رموز معلمين</option>
+              </Select>
+            </Field>
+            <Field label="اسم الدفعة (اختياري)">
+              <Input
+                value={importBatchLabel}
+                onChange={(e) => setImportBatchLabel(e.target.value)}
+                placeholder="مثال: دفعة مستوردة"
+              />
+            </Field>
+          </div>
+
+          <div className="p-4 rounded-xl border border-dashed border-[#CBD4DE] dark:border-[#2A394A] space-y-3">
+            <p className="text-sm font-bold text-[#111820] dark:text-[#EDF1F5]">الطريقة 1: رفع ملف Excel أو CSV</p>
+            <p className="text-xs text-[#52606D] dark:text-[#93A1B1]">
+              ضع الرموز في عمود باسم <strong>الرمز</strong>، ويمكنك إضافة عمود <strong>النوع</strong> (معلم / طالب).
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 text-sm font-medium rounded-lg bg-[#0B6B53] hover:bg-[#085441] dark:bg-[#22A07E] text-white dark:text-[#061812] cursor-pointer whitespace-nowrap">
+                <Upload className="w-4 h-4" />
+                <span>{importSubmitting ? 'جارٍ الاستيراد...' : 'اختيار ملف Excel / CSV'}</span>
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  disabled={importSubmitting}
+                  onChange={handleImportCodesExcel}
+                  className="hidden"
+                />
+              </label>
+              <Button type="button" variant="secondary" onClick={downloadCodesTemplateExcel}>
+                <Download className="w-4 h-4" />
+                <span>تحميل نموذج Excel</span>
+              </Button>
+            </div>
+          </div>
+
+          <form onSubmit={handleImportPastedCodes} className="space-y-3 pt-1 border-t border-[#DCE2E8] dark:border-[#23303F]">
+            <p className="text-sm font-bold text-[#111820] dark:text-[#EDF1F5]">الطريقة 2: لصق الرموز مباشرة</p>
+            <Field
+              label="الرموز (رمز من 5 أرقام في كل سطر أو مفصولة بفواصل)"
+              hint={`تم التعرف على ${parsePastedCodes(importPasteText, importDefaultType).length} رمز من 5 أرقام`}
+            >
+              <textarea
+                rows={4}
+                dir="ltr"
+                value={importPasteText}
+                onChange={(e) => setImportPasteText(e.target.value)}
+                placeholder={'48291\n73942\n95168'}
+                className="w-full px-3.5 py-2.5 text-sm font-mono-code rounded-lg bg-white dark:bg-[#0E151D] text-[#111820] dark:text-[#EDF1F5] border border-[#DCE2E8] dark:border-[#23303F] focus:border-[#0B6B53] dark:focus:border-[#22A07E] focus:outline-none"
+              />
+            </Field>
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="secondary" onClick={() => setImportModalOpen(false)}>إغلاق</Button>
+              <Button type="submit" disabled={importSubmitting}>
+                {importSubmitting ? 'جارٍ الاستيراد...' : 'استيراد الرموز الملصقة'}
+              </Button>
+            </div>
+          </form>
+        </div>
       </Modal>
 
       {/* Assign Code Modal */}

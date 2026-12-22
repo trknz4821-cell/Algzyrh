@@ -5,16 +5,19 @@ import express from 'express';
 import {
   type AuthedRequest,
   attachAuth,
+  checkLoginLockout,
   checkRateLimit,
+  clearLoginFailures,
   clearSessionCookie,
   createSession,
+  delayLoginFailure,
   isAdminConfigured,
+  recordLoginFailure,
   requireAuth,
   requireCsrfHeader,
   verifyAdminPassword,
 } from './server/auth';
 import {
-  ALL_CLASSES_SHARED_CODE,
   ALL_CLASSES_STUDENT_USER_ID,
   ALL_CLASSES_TEACHER_USER_ID,
   isPlaceholderAccountName,
@@ -161,9 +164,13 @@ app.post('/api/auth/admin/setup', (req, res) => {
   res.status(201).json({ ok: true, role: 'admin' });
 });
 
-app.post('/api/auth/admin/login', (req, res) => {
-  if (!checkRateLimit(req, 'admin_login', 15, 60_000)) {
-    res.status(429).json({ error: 'محاولات دخول كثيرة. يرجى الانتظار دقيقة واحدة.' });
+app.post('/api/auth/admin/login', async (req, res) => {
+  const lock = checkLoginLockout(req, 'admin_login');
+  if (lock.locked) {
+    res.setHeader('Retry-After', String(lock.retryAfterSec));
+    res.status(429).json({
+      error: `تم إيقاف محاولات الدخول مؤقتاً بسبب محاولات متكررة غير صحيحة. يرجى الانتظار ${lock.remainingMinutes} دقيقة.`,
+    });
     return;
   }
   if (!isAdminConfigured()) {
@@ -172,9 +179,26 @@ app.post('/api/auth/admin/login', (req, res) => {
   }
   const password = String(req.body?.password ?? '');
   if (!password || !verifyAdminPassword(password)) {
-    res.status(401).json({ error: 'كلمة مرور المدير غير صحيحة.' });
+    const fail = recordLoginFailure(req, 'admin_login');
+    await delayLoginFailure();
+    if (fail.locked) {
+      logAudit({
+        actorName: 'حماية الدخول',
+        actorRole: 'system',
+        action: 'حظر مؤقت بعد محاولات دخول فاشلة متكررة للإدارة',
+        targetType: 'auth',
+      });
+      res.status(429).json({
+        error: `تم إيقاف محاولات الدخول مؤقتاً لمدة ${fail.remainingMinutes} دقيقة لحماية الحساب.`,
+      });
+      return;
+    }
+    res.status(401).json({
+      error: `كلمة مرور المدير غير صحيحة. (متبقٍ ${fail.remainingAttempts} محاولات قبل الإيقاف المؤقت)`,
+    });
     return;
   }
+  clearLoginFailures(req, 'admin_login');
   const rememberMe = Boolean(req.body?.rememberMe);
   createSession(res, req, 'admin-root', 'admin', rememberMe);
   logAudit({
@@ -188,26 +212,37 @@ app.post('/api/auth/admin/login', (req, res) => {
 });
 
 function handleCodeLogin(expectedRole: 'teacher' | 'student') {
-  return (req: express.Request, res: express.Response) => {
-    if (!checkRateLimit(req, `${expectedRole}_login`, 25, 60_000)) {
-      res.status(429).json({ error: 'محاولات دخول كثيرة. يرجى الانتظار دقيقة واحدة والمحاولة مرة أخرى.' });
+  const bucket = `${expectedRole}_login`;
+  return async (req: express.Request, res: express.Response) => {
+    const lock = checkLoginLockout(req, bucket);
+    if (lock.locked) {
+      res.setHeader('Retry-After', String(lock.retryAfterSec));
+      res.status(429).json({
+        error: `تم إيقاف محاولات الدخول مؤقتاً بسبب محاولات عشوائية متكررة. يرجى الانتظار ${lock.remainingMinutes} دقيقة.`,
+      });
       return;
     }
+
     const rawCode = String(req.body?.code ?? '');
     const check = validateCodeFormat(rawCode, expectedRole);
     if (!check.valid) {
+      const fail = recordLoginFailure(req, bucket);
+      await delayLoginFailure();
+      if (fail.locked) {
+        res.status(429).json({
+          error: `تم إيقاف محاولات الدخول مؤقتاً لمدة ${fail.remainingMinutes} دقيقة لحماية الحسابات.`,
+        });
+        return;
+      }
       res.status(400).json({ error: check.reason });
       return;
     }
 
-    const codeHash =
-      check.normalized === ALL_CLASSES_SHARED_CODE && expectedRole === 'student'
-        ? hashCodeForLookup(`student:${ALL_CLASSES_SHARED_CODE}`)
-        : hashCodeForLookup(check.normalized);
+    const codeHash = hashCodeForLookup(check.normalized);
     const row = db
       .prepare(
         `SELECT ac.id AS code_id, ac.code_type, ac.status AS code_status, ac.assigned_user_id,
-                u.id AS user_id, u.role, u.full_name, u.status AS user_status, u.class_id, u.active_class_id
+                u.id AS user_id, u.role, u.full_name, u.status AS user_status
          FROM access_codes ac
          LEFT JOIN users u ON u.id = ac.assigned_user_id
          WHERE ac.code_hash = ?`
@@ -222,47 +257,42 @@ function handleCodeLogin(expectedRole: 'teacher' | 'student') {
           role: string | null;
           full_name: string | null;
           user_status: string | null;
-          class_id: string | null;
-          active_class_id: string | null;
         }
       | undefined;
 
-    if (!row) {
-      res.status(401).json({ error: 'رمز الدخول غير موجود أو غير صحيح.' });
-      return;
-    }
-    if (row.code_type !== expectedRole) {
-      res.status(403).json({
-        error:
-          expectedRole === 'teacher'
-            ? 'هذا الرمز مخصص لحسابات الطلاب فقط ولا يمكن استخدامه في دخول المعلمين.'
-            : 'هذا الرمز مخصص لحسابات المعلمين فقط ولا يمكن استخدامه في دخول الطلاب.',
+    // Uniform generic rejection on ANY invalid, wrong-role, unassigned, suspended, or revoked code
+    // to prevent guessing valid codes or exposing account owners' names.
+    const isAllowed =
+      Boolean(row) &&
+      row!.code_type === expectedRole &&
+      row!.code_status === 'active' &&
+      Boolean(row!.assigned_user_id) &&
+      Boolean(row!.user_id) &&
+      row!.role === expectedRole &&
+      row!.user_status === 'active';
+
+    if (!isAllowed || !row || !row.user_id) {
+      const fail = recordLoginFailure(req, bucket);
+      await delayLoginFailure();
+      if (fail.locked) {
+        logAudit({
+          actorName: 'حماية الدخول',
+          actorRole: 'system',
+          action: expectedRole === 'teacher' ? 'حظر مؤقت لمحاولات دخول معلم متكررة' : 'حظر مؤقت لمحاولات دخول طالب متكررة',
+          targetType: 'auth',
+        });
+        res.status(429).json({
+          error: `تم إيقاف محاولات الدخول مؤقتاً لمدة ${fail.remainingMinutes} دقيقة بسبب محاولات متكررة غير صحيحة.`,
+        });
+        return;
+      }
+      res.status(401).json({
+        error: `رمز الدخول غير صحيح أو غير مفعل. (متبقٍ ${fail.remainingAttempts} محاولات قبل الإيقاف المؤقت)`,
       });
-      return;
-    }
-    if (row.code_status === 'revoked') {
-      res.status(403).json({ error: 'تم إلغاء هذا الرمز. يرجى مراجعة إدارة المدرسة لإصدار رمز بديل.' });
-      return;
-    }
-    if (row.code_status === 'suspended') {
-      res.status(403).json({ error: 'هذا الرمز موقوف حالياً. يرجى مراجعة إدارة المدرسة.' });
-      return;
-    }
-    if (row.code_status === 'unassigned' || !row.assigned_user_id || !row.user_id) {
-      res.status(403).json({
-        error: 'هذا الرمز غير مربوط بحساب مفعل بعد. يرجى مراجعة مدير المدرسة لتخصيص الرمز وربطه بحسابك.',
-      });
-      return;
-    }
-    if (row.role !== expectedRole) {
-      res.status(403).json({ error: 'نوع الرمز لا يطابق نوع الحساب المرتبط به.' });
-      return;
-    }
-    if (row.user_status !== 'active' || row.code_status !== 'active') {
-      res.status(403).json({ error: 'هذا الحساب غير مفعل أو موقوف حالياً. يرجى التواصل مع الإدارة.' });
       return;
     }
 
+    clearLoginFailures(req, bucket);
     const rememberMe = expectedRole === 'teacher' ? req.body?.rememberMe !== false : Boolean(req.body?.rememberMe);
     createSession(res, req, row.user_id, expectedRole, rememberMe);
 
@@ -275,10 +305,10 @@ function handleCodeLogin(expectedRole: 'teacher' | 'student') {
       details: { rememberMe },
     });
 
+    // Do not return account owner's name on the login endpoint; authenticated /api/auth/me fetches profile data.
     res.json({
       ok: true,
       role: expectedRole,
-      full_name: row.full_name,
       needs_name_setup: isPlaceholderAccountName(row.full_name),
     });
   };
