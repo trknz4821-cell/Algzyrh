@@ -1,0 +1,390 @@
+import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import {
+  type AuthedRequest,
+  attachAuth,
+  checkRateLimit,
+  clearSessionCookie,
+  createSession,
+  isAdminConfigured,
+  requireAuth,
+  requireCsrfHeader,
+  verifyAdminPassword,
+} from './server/auth';
+import {
+  ALL_CLASSES_SHARED_CODE,
+  ALL_CLASSES_STUDENT_USER_ID,
+  ALL_CLASSES_TEACHER_USER_ID,
+  isPlaceholderAccountName,
+  normalizeFullName,
+  validateCodeFormat,
+} from './server/core';
+import {
+  db,
+  getConfig,
+  hashCodeForLookup,
+  hashPassword,
+  logAudit,
+  nowIso,
+  setConfig,
+} from './server/db';
+import { adminRouter } from './server/routes/admin';
+import { mediaRouter } from './server/routes/media';
+import { studentRouter } from './server/routes/student';
+import { teacherRouter } from './server/routes/teacher';
+
+const app = express();
+const PORT = Number(process.env.PORT ?? 3000);
+
+app.set('trust proxy', 1);
+
+// Basic security headers (do not set X-Frame-Options because AI Studio previews in an iframe)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  next();
+});
+
+// Media upload parses its own raw binary body, so apply JSON parser selectively
+app.use((req, res, next) => {
+  if (req.path === '/api/media/upload') return next();
+  express.json({ limit: '5mb' })(req, res, next);
+});
+
+app.use('/api', attachAuth);
+app.use('/api', requireCsrfHeader);
+
+// ======================== PUBLIC & AUTH ROUTES ========================
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/status', (_req, res) => {
+  res.json({
+    schoolName: getConfig('school_name') ?? 'متوسطة الجزيرة',
+    schoolSubtitle: getConfig('school_subtitle') ?? 'منصة التعليم والاختبارات الإلكترونية',
+    adminConfigured: isAdminConfigured(),
+  });
+});
+
+app.get('/api/auth/me', (req: AuthedRequest, res) => {
+  if (!req.user) {
+    res.json({ authenticated: false, user: null });
+    return;
+  }
+  const u = req.user;
+  let classes: unknown[] = [];
+  let subjects: unknown[] = [];
+  let studentClass: unknown = null;
+
+  if (u.role === 'teacher') {
+    classes = u.assigned_class_ids.length
+      ? db
+          .prepare(
+            `SELECT * FROM classes WHERE id IN (${u.assigned_class_ids.map(() => '?').join(',')}) ORDER BY sort_order ASC`
+          )
+          .all(...u.assigned_class_ids)
+      : [];
+    subjects = u.assigned_subject_ids.length
+      ? db
+          .prepare(
+            `SELECT * FROM subjects WHERE id IN (${u.assigned_subject_ids.map(() => '?').join(',')}) ORDER BY sort_order ASC`
+          )
+          .all(...u.assigned_subject_ids)
+      : [];
+  } else if (u.role === 'student') {
+    if (u.id === ALL_CLASSES_STUDENT_USER_ID) {
+      classes = db.prepare('SELECT * FROM classes ORDER BY sort_order ASC').all();
+    }
+    if (u.class_id) {
+      studentClass = db.prepare('SELECT * FROM classes WHERE id = ?').get(u.class_id) ?? null;
+    }
+  }
+
+  const isAllClasses = u.id === ALL_CLASSES_TEACHER_USER_ID || u.id === ALL_CLASSES_STUDENT_USER_ID;
+
+  res.json({
+    authenticated: true,
+    user: {
+      id: u.id,
+      role: u.role,
+      full_name: u.full_name,
+      identifier: u.identifier,
+      class_id: u.class_id,
+      active_class_id: u.active_class_id,
+      remember_me: u.remember_me,
+      needs_name_setup: (u.role === 'teacher' || u.role === 'student') && isPlaceholderAccountName(u.full_name),
+      is_all_classes: isAllClasses,
+      classes,
+      subjects,
+      student_class: studentClass,
+    },
+  });
+});
+
+// First-run atomic Admin password claim (locked once configured or ADMIN_PASSCODE env var is set)
+app.post('/api/auth/admin/setup', (req, res) => {
+  if (!checkRateLimit(req, 'admin_setup', 10, 60_000)) {
+    res.status(429).json({ error: 'محاولات كثيرة. يرجى الانتظار دقيقة واحدة.' });
+    return;
+  }
+  if (isAdminConfigured()) {
+    res.status(409).json({ error: 'تم إعداد كلمة مرور الإدارة مسبقاً.' });
+    return;
+  }
+  const password = String(req.body?.password ?? '');
+  const confirmPassword = String(req.body?.confirmPassword ?? password);
+  if (password.length < 8) {
+    res.status(400).json({ error: 'يجب أن تتكون كلمة مرور المدير من 8 أحرف أو أرقام على الأقل.' });
+    return;
+  }
+  if (password !== confirmPassword) {
+    res.status(400).json({ error: 'كلمتا المرور غير متطابقتين.' });
+    return;
+  }
+
+  setConfig('admin_password_hash', hashPassword(password));
+  const rememberMe = req.body?.rememberMe !== false;
+  createSession(res, req, 'admin-root', 'admin', rememberMe);
+
+  logAudit({
+    actorUserId: 'admin-root',
+    actorName: 'مدير متوسطة الجزيرة',
+    actorRole: 'admin',
+    action: 'إعداد كلمة مرور المدير لأول مرة',
+    targetType: 'auth',
+  });
+
+  res.status(201).json({ ok: true, role: 'admin' });
+});
+
+app.post('/api/auth/admin/login', (req, res) => {
+  if (!checkRateLimit(req, 'admin_login', 15, 60_000)) {
+    res.status(429).json({ error: 'محاولات دخول كثيرة. يرجى الانتظار دقيقة واحدة.' });
+    return;
+  }
+  if (!isAdminConfigured()) {
+    res.status(400).json({ error: 'لم يتم إعداد كلمة مرور المدير بعد.', needsSetup: true });
+    return;
+  }
+  const password = String(req.body?.password ?? '');
+  if (!password || !verifyAdminPassword(password)) {
+    res.status(401).json({ error: 'كلمة مرور المدير غير صحيحة.' });
+    return;
+  }
+  const rememberMe = Boolean(req.body?.rememberMe);
+  createSession(res, req, 'admin-root', 'admin', rememberMe);
+  logAudit({
+    actorUserId: 'admin-root',
+    actorName: 'مدير متوسطة الجزيرة',
+    actorRole: 'admin',
+    action: 'تسجيل دخول مدير المدرسة',
+    targetType: 'auth',
+  });
+  res.json({ ok: true, role: 'admin' });
+});
+
+function handleCodeLogin(expectedRole: 'teacher' | 'student') {
+  return (req: express.Request, res: express.Response) => {
+    if (!checkRateLimit(req, `${expectedRole}_login`, 25, 60_000)) {
+      res.status(429).json({ error: 'محاولات دخول كثيرة. يرجى الانتظار دقيقة واحدة والمحاولة مرة أخرى.' });
+      return;
+    }
+    const rawCode = String(req.body?.code ?? '');
+    const check = validateCodeFormat(rawCode, expectedRole);
+    if (!check.valid) {
+      res.status(400).json({ error: check.reason });
+      return;
+    }
+
+    const codeHash =
+      check.normalized === ALL_CLASSES_SHARED_CODE && expectedRole === 'student'
+        ? hashCodeForLookup(`student:${ALL_CLASSES_SHARED_CODE}`)
+        : hashCodeForLookup(check.normalized);
+    const row = db
+      .prepare(
+        `SELECT ac.id AS code_id, ac.code_type, ac.status AS code_status, ac.assigned_user_id,
+                u.id AS user_id, u.role, u.full_name, u.status AS user_status, u.class_id, u.active_class_id
+         FROM access_codes ac
+         LEFT JOIN users u ON u.id = ac.assigned_user_id
+         WHERE ac.code_hash = ?`
+      )
+      .get(codeHash) as
+      | {
+          code_id: string;
+          code_type: string;
+          code_status: string;
+          assigned_user_id: string | null;
+          user_id: string | null;
+          role: string | null;
+          full_name: string | null;
+          user_status: string | null;
+          class_id: string | null;
+          active_class_id: string | null;
+        }
+      | undefined;
+
+    if (!row) {
+      res.status(401).json({ error: 'رمز الدخول غير موجود أو غير صحيح.' });
+      return;
+    }
+    if (row.code_type !== expectedRole) {
+      res.status(403).json({
+        error:
+          expectedRole === 'teacher'
+            ? 'هذا الرمز مخصص لحسابات الطلاب فقط ولا يمكن استخدامه في دخول المعلمين.'
+            : 'هذا الرمز مخصص لحسابات المعلمين فقط ولا يمكن استخدامه في دخول الطلاب.',
+      });
+      return;
+    }
+    if (row.code_status === 'revoked') {
+      res.status(403).json({ error: 'تم إلغاء هذا الرمز. يرجى مراجعة إدارة المدرسة لإصدار رمز بديل.' });
+      return;
+    }
+    if (row.code_status === 'suspended') {
+      res.status(403).json({ error: 'هذا الرمز موقوف حالياً. يرجى مراجعة إدارة المدرسة.' });
+      return;
+    }
+    if (row.code_status === 'unassigned' || !row.assigned_user_id || !row.user_id) {
+      res.status(403).json({
+        error: 'هذا الرمز غير مربوط بحساب مفعل بعد. يرجى مراجعة مدير المدرسة لتخصيص الرمز وربطه بحسابك.',
+      });
+      return;
+    }
+    if (row.role !== expectedRole) {
+      res.status(403).json({ error: 'نوع الرمز لا يطابق نوع الحساب المرتبط به.' });
+      return;
+    }
+    if (row.user_status !== 'active' || row.code_status !== 'active') {
+      res.status(403).json({ error: 'هذا الحساب غير مفعل أو موقوف حالياً. يرجى التواصل مع الإدارة.' });
+      return;
+    }
+
+    const rememberMe = expectedRole === 'teacher' ? req.body?.rememberMe !== false : Boolean(req.body?.rememberMe);
+    createSession(res, req, row.user_id, expectedRole, rememberMe);
+
+    logAudit({
+      actorUserId: row.user_id,
+      actorName: row.full_name ?? '',
+      actorRole: expectedRole,
+      action: expectedRole === 'teacher' ? 'تسجيل دخول معلم' : 'تسجيل دخول طالب',
+      targetType: 'auth',
+      details: { rememberMe },
+    });
+
+    res.json({
+      ok: true,
+      role: expectedRole,
+      full_name: row.full_name,
+      needs_name_setup: isPlaceholderAccountName(row.full_name),
+    });
+  };
+}
+
+app.post('/api/auth/teacher/login', handleCodeLogin('teacher'));
+app.post('/api/auth/student/login', handleCodeLogin('student'));
+
+// Mandatory one-time name entry for active pre-partitioned accounts that still have a placeholder name
+app.post('/api/auth/complete-name', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.user!;
+  if (user.role !== 'teacher' && user.role !== 'student') {
+    res.status(403).json({ error: 'هذا الإجراء متاح للمعلمين والطلاب فقط.' });
+    return;
+  }
+  if (!isPlaceholderAccountName(user.full_name)) {
+    res.status(409).json({ error: 'تم تسجيل اسمك مسبقاً. لتعديل الاسم يرجى التواصل مع إدارة المدرسة.' });
+    return;
+  }
+
+  const fullName = normalizeFullName(String(req.body?.full_name ?? ''));
+  if (fullName.length < 3 || fullName.length > 80) {
+    res.status(400).json({ error: 'يرجى كتابة اسمك الكامل (3 أحرف على الأقل).' });
+    return;
+  }
+  if (isPlaceholderAccountName(fullName)) {
+    res.status(400).json({ error: 'يرجى إدخال اسمك الحقيقي الكامل بدلاً من الاسم الافتراضي.' });
+    return;
+  }
+
+  db.prepare('UPDATE users SET full_name = ?, updated_at = ? WHERE id = ?').run(fullName, nowIso(), user.id);
+
+  logAudit({
+    actorUserId: user.id,
+    actorName: fullName,
+    actorRole: user.role,
+    action: user.role === 'teacher' ? 'تسجيل اسم معلم عند أول دخول' : 'تسجيل اسم طالب عند أول دخول',
+    targetType: user.role,
+    targetId: user.id,
+  });
+
+  res.json({ ok: true, full_name: fullName, needs_name_setup: false });
+});
+
+app.post('/api/auth/logout', (req: AuthedRequest, res) => {
+  if (req.user) {
+    db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ?').run(nowIso(), req.user.session_id);
+  }
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/logout-all', requireAuth, (req: AuthedRequest, res) => {
+  const user = req.user!;
+  db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(nowIso(), user.id);
+  clearSessionCookie(res);
+  logAudit({
+    actorUserId: user.id,
+    actorName: user.full_name,
+    actorRole: user.role,
+    action: 'تسجيل الخروج من جميع الأجهزة',
+    targetType: 'auth',
+  });
+  res.json({ ok: true });
+});
+
+// Mount protected role routers
+app.use('/api/admin', adminRouter);
+app.use('/api/teacher', teacherRouter);
+app.use('/api/student', studentRouter);
+app.use('/api/media', mediaRouter);
+
+// API 404 handler
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'المسار المطلوب غير موجود.' });
+});
+
+// Frontend serving (Vite dev middleware in development, static dist in production)
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('لم يتم بناء الواجهة بعد.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Al-Jazirah platform listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

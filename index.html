@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>متوسطة الجزيرة — منصة التعليم والاختبارات الإلكترونية</title>
+    <meta name="description" content="منصة التعليم والاختبارات الإلكترونية لمتوسطة الجزيرة في المملكة العربية السعودية لإدارة الفصول والاختبارات والواجبات والتسميع الصوتي ورصد الدرجات." />
+    <meta property="og:title" content="متوسطة الجزيرة — منصة التعليم والاختبارات الإلكترونية" />
+    <meta property="og:description" content="منصة موحدة للمعلمين والطلاب والاختبارات والتسميع الشفهي والواجبات ورصد الدرجات." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0B6B53" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=Tajawal:wght@500;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('aljazirah_theme');
+          if (t === 'dark') {
+            document.documentElement.classList.add('dark');
+          } else if (t === 'light') {
+            document.documentElement.classList.remove('dark');
+          } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-[#F6F7F9] text-[#111820] dark:bg-[#0B1117] dark:text-[#EDF1F5] antialiased selection:bg-[#0B6B53]/20 selection:text-[#0B6B53]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "name": "متوسطة الجزيرة",
+  "description": "منصة التعليم والاختبارات الإلكترونية لمتوسطة الجزيرة في المملكة العربية السعودية لإدارة الفصول والاختبارات والواجبات والتسميع الصوتي ورصد الدرجات.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,241 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useState } from 'react';
+import { apiRequest } from './api';
+import { AdminPortal } from './components/AdminPortal';
+import { CompleteNameView } from './components/CompleteNameView';
+import { LandingView } from './components/LandingView';
+import { LoginView } from './components/LoginView';
+import { StudentPortal } from './components/StudentPortal';
+import { TeacherClassPicker } from './components/TeacherClassPicker';
+import { TeacherPortal } from './components/TeacherPortal';
+import { ThemeProvider } from './components/ThemeContext';
+import type { AuthUser, ClassItem } from './types';
+
+function AppInner() {
+  const [initializing, setInitializing] = useState(true);
+  const [schoolName, setSchoolName] = useState('متوسطة الجزيرة');
+  const [schoolSubtitle, setSchoolSubtitle] = useState('منصة التعليم والاختبارات الإلكترونية');
+  const [adminConfigured, setAdminConfigured] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [loginRole, setLoginRole] = useState<'teacher' | 'student' | 'admin' | null>(null);
+  const [activeTeacherClass, setActiveTeacherClass] = useState<ClassItem | null>(null);
+  const [showClassPicker, setShowClassPicker] = useState(false);
+
+  const loadSession = useCallback(async (fromFreshLogin = false) => {
+    try {
+      const [status, me] = await Promise.all([
+        apiRequest<{ schoolName: string; schoolSubtitle: string; adminConfigured: boolean }>('/api/auth/status'),
+        apiRequest<{ authenticated: boolean; user: AuthUser | null }>('/api/auth/me'),
+      ]);
+      setSchoolName(status.schoolName);
+      setSchoolSubtitle(status.schoolSubtitle);
+      setAdminConfigured(status.adminConfigured);
+
+      if (me.authenticated && me.user) {
+        setUser(me.user);
+        setLoginRole(null);
+        if (me.user.role === 'teacher') {
+          const classes = me.user.classes ?? [];
+          if (classes.length === 1) {
+            setActiveTeacherClass(classes[0]);
+            setShowClassPicker(false);
+          } else if (fromFreshLogin) {
+            // Always show class picker right after fresh teacher login when >1 class is assigned
+            setActiveTeacherClass(null);
+            setShowClassPicker(true);
+          } else {
+            // Returning persistent session: restore last selected class if available
+            const lastClass = classes.find((c) => c.id === me.user!.active_class_id) ?? null;
+            if (lastClass) {
+              setActiveTeacherClass(lastClass);
+              setShowClassPicker(false);
+            } else {
+              setActiveTeacherClass(null);
+              setShowClassPicker(true);
+            }
+          }
+        } else if (me.user.role === 'student' && me.user.is_all_classes) {
+          setShowClassPicker(fromFreshLogin || !me.user.student_class);
+        }
+      } else {
+        setUser(null);
+        setActiveTeacherClass(null);
+        setShowClassPicker(false);
+      }
+    } catch {
+      setUser(null);
+    } finally {
+      setInitializing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSession(false);
+  }, [loadSession]);
+
+  async function handleLogout() {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local state regardless
+    }
+    setUser(null);
+    setActiveTeacherClass(null);
+    setShowClassPicker(false);
+    setLoginRole(null);
+  }
+
+  async function handleLogoutAll() {
+    try {
+      await apiRequest('/api/auth/logout-all', { method: 'POST' });
+    } catch {
+      // Clear local state regardless
+    }
+    setUser(null);
+    setActiveTeacherClass(null);
+    setShowClassPicker(false);
+    setLoginRole(null);
+  }
+
+  async function handleSelectTeacherClass(classId: string) {
+    if (!user) return;
+    const found = user.classes.find((c) => c.id === classId);
+    if (!found) return;
+    try {
+      await apiRequest('/api/teacher/select-class', {
+        method: 'POST',
+        body: JSON.stringify({ class_id: classId }),
+      });
+      setUser({ ...user, active_class_id: classId });
+      setActiveTeacherClass(found);
+      setShowClassPicker(false);
+    } catch {
+      // Let picker stay open on error
+    }
+  }
+
+  async function handleSelectStudentClass(classId: string) {
+    if (!user) return;
+    try {
+      const res = await apiRequest<{ ok: boolean; student_class: ClassItem }>('/api/student/select-class', {
+        method: 'POST',
+        body: JSON.stringify({ class_id: classId }),
+      });
+      setUser({ ...user, class_id: classId, active_class_id: classId, student_class: res.student_class });
+      setShowClassPicker(false);
+    } catch {
+      // Let picker stay open on error
+    }
+  }
+
+  if (initializing) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-[#F6F7F9] dark:bg-[#0B1117] text-[#52606D] dark:text-[#93A1B1] text-sm">
+        جارٍ تحميل منصة {schoolName}...
+      </div>
+    );
+  }
+
+  if (user) {
+    if (user.role === 'admin') {
+      return (
+        <AdminPortal
+          user={user}
+          schoolName={schoolName}
+          onLogout={handleLogout}
+          onSchoolNameChange={setSchoolName}
+        />
+      );
+    }
+    if ((user.role === 'teacher' || user.role === 'student') && user.needs_name_setup) {
+      return (
+        <CompleteNameView
+          user={user}
+          schoolName={schoolName}
+          onCompleted={(fullName) => {
+            setUser((prev) => (prev ? { ...prev, full_name: fullName, needs_name_setup: false } : prev));
+          }}
+          onLogout={handleLogout}
+        />
+      );
+    }
+    if (user.role === 'student') {
+      if (user.is_all_classes && (showClassPicker || !user.student_class)) {
+        return (
+          <TeacherClassPicker
+            user={user}
+            schoolName={schoolName}
+            onSelectClass={handleSelectStudentClass}
+            onLogout={handleLogout}
+          />
+        );
+      }
+      return (
+        <StudentPortal
+          key={user.is_all_classes ? user.class_id ?? 'all' : user.id}
+          user={user}
+          schoolName={schoolName}
+          onSwitchClass={user.is_all_classes ? () => setShowClassPicker(true) : undefined}
+          onLogout={handleLogout}
+        />
+      );
+    }
+    if (user.role === 'teacher') {
+      if (showClassPicker || !activeTeacherClass) {
+        return (
+          <TeacherClassPicker
+            user={user}
+            schoolName={schoolName}
+            onSelectClass={handleSelectTeacherClass}
+            onLogout={handleLogout}
+          />
+        );
+      }
+      return (
+        <TeacherPortal
+          user={user}
+          schoolName={schoolName}
+          activeClass={activeTeacherClass}
+          onSwitchClass={() => setShowClassPicker(true)}
+          onLogout={handleLogout}
+          onLogoutAll={handleLogoutAll}
+        />
+      );
+    }
+  }
+
+  if (loginRole) {
+    return (
+      <LoginView
+        role={loginRole}
+        schoolName={schoolName}
+        adminConfigured={adminConfigured}
+        onBack={() => setLoginRole(null)}
+        onSwitchRole={setLoginRole}
+        onAuthenticated={async () => {
+          await loadSession(true);
+        }}
+      />
+    );
+  }
+
+  return (
+    <LandingView
+      schoolName={schoolName}
+      schoolSubtitle={schoolSubtitle}
+      onSelectPortal={(role) => setLoginRole(role)}
+    />
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <AppInner />
+    </ThemeProvider>
+  );
+}

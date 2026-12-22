@@ -1,0 +1,101 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Tajawal', 'IBM Plex Sans Arabic', sans-serif;
+    --font-sans: 'IBM Plex Sans Arabic', 'Tajawal', sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    --canvas: #f6f7f9;
+    --surface: #ffffff;
+    --surface-muted: #eff2f5;
+    --ink: #111820;
+    --ink-muted: #52606d;
+    --border-hairline: #dce2e8;
+    --accent: #0b6b53;
+    --accent-hover: #085441;
+    --accent-soft: #e6f2ee;
+  }
+
+  .dark {
+    --canvas: #0b1117;
+    --surface: #121a23;
+    --surface-muted: #18222e;
+    --ink: #edf1f5;
+    --ink-muted: #93a1b1;
+    --border-hairline: #23303f;
+    --accent: #22a07e;
+    --accent-hover: #2cb48f;
+    --accent-soft: #102b25;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    direction: rtl;
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-code {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  body {
+    background-color: var(--canvas);
+    color: var(--ink);
+    min-height: 100dvh;
+    overflow-x: clip;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+}
+
+/* Smooth safe-area handling for iPhone Safari */
+.safe-pb {
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+.safe-pt {
+  padding-top: env(safe-area-inset-top);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Clean RTL Print-to-PDF Styles */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    direction: rtl !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+}
