@@ -9,6 +9,7 @@ import { AdminPortal } from './components/AdminPortal';
 import { CompleteNameView } from './components/CompleteNameView';
 import { LandingView } from './components/LandingView';
 import { LoginView } from './components/LoginView';
+import { MaintenanceView } from './components/MaintenanceView';
 import { StudentPortal } from './components/StudentPortal';
 import { TeacherClassPicker } from './components/TeacherClassPicker';
 import { TeacherPortal } from './components/TeacherPortal';
@@ -35,6 +36,10 @@ function AppInner() {
   const [schoolName, setSchoolName] = useState('متوسطة الجزيرة');
   const [schoolSubtitle, setSchoolSubtitle] = useState('منصة التعليم والاختبارات الإلكترونية');
   const [adminConfigured, setAdminConfigured] = useState(true);
+  const [maintenanceMode, setMaintenanceMode] = useState(false);
+  const [maintenanceMessage, setMaintenanceMessage] = useState(
+    'نعمل حالياً على بعض التحسينات والتحديثات لتقديم تجربة أفضل لكم. انتظرونا قريباً بإذن الله!'
+  );
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loginRole, setLoginRole] = useState<PortalRole | null>(() => readPortalFromHash());
   const [activeTeacherClass, setActiveTeacherClass] = useState<ClassItem | null>(null);
@@ -48,12 +53,20 @@ function AppInner() {
   const loadSession = useCallback(async (fromFreshLogin = false) => {
     try {
       const [status, me] = await Promise.all([
-        apiRequest<{ schoolName: string; schoolSubtitle: string; adminConfigured: boolean }>('/api/auth/status'),
+        apiRequest<{
+          schoolName: string;
+          schoolSubtitle: string;
+          adminConfigured: boolean;
+          maintenanceMode?: boolean;
+          maintenanceMessage?: string;
+        }>('/api/auth/status'),
         apiRequest<{ authenticated: boolean; user: AuthUser | null }>('/api/auth/me'),
       ]);
       setSchoolName(status.schoolName);
       setSchoolSubtitle(status.schoolSubtitle);
       setAdminConfigured(status.adminConfigured);
+      setMaintenanceMode(Boolean(status.maintenanceMode));
+      if (status.maintenanceMessage) setMaintenanceMessage(status.maintenanceMessage);
 
       if (me.authenticated && me.user) {
         setUser(me.user);
@@ -167,8 +180,26 @@ function AppInner() {
         <AdminPortal
           user={user}
           schoolName={schoolName}
+          maintenanceMode={maintenanceMode}
+          onMaintenanceChange={(enabled, msg) => {
+            setMaintenanceMode(enabled);
+            if (msg) setMaintenanceMessage(msg);
+          }}
           onLogout={handleLogout}
           onSchoolNameChange={setSchoolName}
+        />
+      );
+    }
+    if (maintenanceMode) {
+      return (
+        <MaintenanceView
+          schoolName={schoolName}
+          schoolSubtitle={schoolSubtitle}
+          message={maintenanceMessage}
+          onRetry={() => {
+            loadSession(false);
+          }}
+          onOpenAdmin={() => selectPortal('admin')}
         />
       );
     }
@@ -227,6 +258,20 @@ function AppInner() {
         />
       );
     }
+  }
+
+  if (maintenanceMode && loginRole !== 'admin') {
+    return (
+      <MaintenanceView
+        schoolName={schoolName}
+        schoolSubtitle={schoolSubtitle}
+        message={maintenanceMessage}
+        onRetry={() => {
+          loadSession(false);
+        }}
+        onOpenAdmin={() => selectPortal('admin')}
+      />
+    );
   }
 
   if (loginRole) {

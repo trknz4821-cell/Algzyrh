@@ -76,7 +76,7 @@ export function LandingView({ schoolName, schoolSubtitle, onSelectPortal }: Land
               onClick={() => onSelectPortal('admin')}
               className="text-sm text-[#0B6B53] dark:text-[#22A07E] font-medium hover:underline cursor-pointer"
             >
-              دخول إدارة المدرسة والرموز
+              دخول إدارة المدرسة
             </button>
           </div>
         </div>

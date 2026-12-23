@@ -124,6 +124,22 @@ function initSchema() {
       PRIMARY KEY (bucket, ip_addr)
     );
 
+    CREATE TABLE IF NOT EXISTS recovery_requests (
+      id TEXT PRIMARY KEY,
+      role TEXT NOT NULL CHECK (role IN ('teacher', 'student')),
+      requester_name TEXT NOT NULL,
+      class_label TEXT,
+      contact_note TEXT,
+      ip_addr TEXT,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'resolved', 'dismissed')),
+      admin_note TEXT,
+      created_at TEXT NOT NULL,
+      resolved_at TEXT,
+      resolved_by TEXT REFERENCES users(id) ON DELETE SET NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_recovery_requests_status ON recovery_requests(status, created_at DESC);
+
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
       token_hash TEXT NOT NULL UNIQUE,
@@ -475,6 +491,13 @@ function seedCoreData(): void {
   if (!getConfig('school_name')) setConfig('school_name', 'متوسطة الجزيرة');
   if (!getConfig('school_subtitle')) setConfig('school_subtitle', 'منصة التعليم والاختبارات الإلكترونية');
   if (!getConfig('recording_retention_days')) setConfig('recording_retention_days', '180');
+  if (getConfig('maintenance_mode') === null) setConfig('maintenance_mode', '1');
+  if (!getConfig('maintenance_message')) {
+    setConfig(
+      'maintenance_message',
+      'نعمل حالياً على بعض التحسينات والتحديثات لتقديم تجربة أفضل لكم. انتظرونا قريباً بإذن الله!'
+    );
+  }
 
   // 2. Ensure Admin user record exists (credentials claimed on first run or overridden by ADMIN_PASSCODE env var)
   const existingAdmin = db.prepare(`SELECT id FROM users WHERE role = 'admin' LIMIT 1`).get() as { id: string } | undefined;

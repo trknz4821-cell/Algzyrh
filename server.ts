@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
@@ -11,6 +12,7 @@ import {
   clearSessionCookie,
   createSession,
   delayLoginFailure,
+  getClientIp,
   isAdminConfigured,
   recordLoginFailure,
   requireAuth,
@@ -65,11 +67,20 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
+const DEFAULT_MAINTENANCE_MESSAGE =
+  'نعمل حالياً على بعض التحسينات والتحديثات لتقديم تجربة أفضل لكم. انتظرونا قريباً بإذن الله!';
+
+function isMaintenanceMode(): boolean {
+  return getConfig('maintenance_mode') === '1';
+}
+
 app.get('/api/auth/status', (_req, res) => {
   res.json({
     schoolName: getConfig('school_name') ?? 'متوسطة الجزيرة',
     schoolSubtitle: getConfig('school_subtitle') ?? 'منصة التعليم والاختبارات الإلكترونية',
     adminConfigured: isAdminConfigured(),
+    maintenanceMode: isMaintenanceMode(),
+    maintenanceMessage: getConfig('maintenance_message') ?? DEFAULT_MAINTENANCE_MESSAGE,
   });
 });
 
@@ -214,6 +225,14 @@ app.post('/api/auth/admin/login', async (req, res) => {
 function handleCodeLogin(expectedRole: 'teacher' | 'student') {
   const bucket = `${expectedRole}_login`;
   return async (req: express.Request, res: express.Response) => {
+    if (isMaintenanceMode()) {
+      res.status(503).json({
+        error: getConfig('maintenance_message') ?? DEFAULT_MAINTENANCE_MESSAGE,
+        maintenance: true,
+      });
+      return;
+    }
+
     const lock = checkLoginLockout(req, bucket);
     if (lock.locked) {
       res.setHeader('Retry-After', String(lock.retryAfterSec));
@@ -317,6 +336,48 @@ function handleCodeLogin(expectedRole: 'teacher' | 'student') {
 app.post('/api/auth/teacher/login', handleCodeLogin('teacher'));
 app.post('/api/auth/student/login', handleCodeLogin('student'));
 
+// Public code recovery request (notifies school admin without revealing whether a code/account exists)
+app.post('/api/auth/recovery-request', (req, res) => {
+  if (!checkRateLimit(req, 'recovery_request', 5, 10 * 60_000)) {
+    res.status(429).json({ error: 'تم إرسال عدة طلبات مؤخراً. يرجى الانتظار قليلاً قبل المحاولة مجدداً.' });
+    return;
+  }
+  const role = String(req.body?.role ?? '');
+  if (role !== 'teacher' && role !== 'student') {
+    res.status(400).json({ error: 'يرجى تحديد نوع الحساب (معلم أو طالب).' });
+    return;
+  }
+  const requesterName = normalizeFullName(String(req.body?.requester_name ?? ''));
+  if (requesterName.length < 2 || requesterName.length > 80) {
+    res.status(400).json({ error: 'يرجى كتابة الاسم الكامل (حرفين على الأقل).' });
+    return;
+  }
+  const classLabel = String(req.body?.class_label ?? '').trim().slice(0, 60) || null;
+  const contactNote = String(req.body?.contact_note ?? '').trim().slice(0, 300) || null;
+  const id = crypto.randomUUID();
+  const ip = getClientIp(req);
+  const t = nowIso();
+
+  db.prepare(
+    `INSERT INTO recovery_requests (id, role, requester_name, class_label, contact_note, ip_addr, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`
+  ).run(id, role, requesterName, classLabel, contactNote, ip, t);
+
+  logAudit({
+    actorName: requesterName,
+    actorRole: role,
+    action: role === 'teacher' ? 'طلب استعادة رمز معلم' : 'طلب استعادة رمز طالب',
+    targetType: 'recovery_request',
+    targetId: id,
+    details: { class_label: classLabel },
+  });
+
+  res.status(201).json({
+    ok: true,
+    message: 'تم إرسال طلب استعادة الرمز إلى إدارة المدرسة بنجاح. سيتم التواصل معك أو تسليمك الرمز الجديد.',
+  });
+});
+
 // Mandatory one-time name entry for active pre-partitioned accounts that still have a placeholder name
 app.post('/api/auth/complete-name', requireAuth, (req: AuthedRequest, res) => {
   const user = req.user!;
@@ -375,10 +436,21 @@ app.post('/api/auth/logout-all', requireAuth, (req: AuthedRequest, res) => {
   res.json({ ok: true });
 });
 
-// Mount protected role routers
+// Mount protected role routers (pause teacher/student routes while maintenance mode is active)
+const blockDuringMaintenance: express.RequestHandler = (_req, res, next) => {
+  if (isMaintenanceMode()) {
+    res.status(503).json({
+      error: getConfig('maintenance_message') ?? DEFAULT_MAINTENANCE_MESSAGE,
+      maintenance: true,
+    });
+    return;
+  }
+  next();
+};
+
 app.use('/api/admin', adminRouter);
-app.use('/api/teacher', teacherRouter);
-app.use('/api/student', studentRouter);
+app.use('/api/teacher', blockDuringMaintenance, teacherRouter);
+app.use('/api/student', blockDuringMaintenance, studentRouter);
 app.use('/api/media', mediaRouter);
 
 // API 404 handler

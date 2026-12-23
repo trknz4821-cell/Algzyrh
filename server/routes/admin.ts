@@ -110,6 +110,10 @@ adminRouter.get('/overview', (_req, res) => {
     )
     .all();
 
+  const pendingRecoveryCount = (
+    db.prepare(`SELECT COUNT(*) AS c FROM recovery_requests WHERE status = 'pending'`).get() as { c: number }
+  ).c;
+
   res.json({
     stats: {
       teacherCodesTotal,
@@ -122,6 +126,7 @@ adminRouter.get('/overview', (_req, res) => {
       assignmentsCount,
       recitationsCount,
       activeSessionsCount,
+      pendingRecoveryCount,
       avgExamPercent: avgExam.avg_pct !== null ? Math.round(avgExam.avg_pct * 10) / 10 : null,
     },
     codeBreakdown,
@@ -1463,6 +1468,68 @@ adminRouter.get('/tasks-overview', (_req, res) => {
   res.json({ exams, assignments, recitations });
 });
 
+adminRouter.get('/recovery-requests', (req, res) => {
+  const status = String(req.query.status ?? 'all');
+  const whereSql = ['pending', 'resolved', 'dismissed'].includes(status) ? 'WHERE status = ?' : '';
+  const params = ['pending', 'resolved', 'dismissed'].includes(status) ? [status] : [];
+  const items = db
+    .prepare(
+      `SELECT id, role, requester_name, class_label, contact_note, status, admin_note, created_at, resolved_at
+       FROM recovery_requests
+       ${whereSql}
+       ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+       LIMIT 200`
+    )
+    .all(...params);
+  const pendingCount = (
+    db.prepare(`SELECT COUNT(*) AS c FROM recovery_requests WHERE status = 'pending'`).get() as { c: number }
+  ).c;
+  res.json({ items, pendingCount });
+});
+
+adminRouter.patch('/recovery-requests/:id', (req: AuthedRequest, res) => {
+  const id = String(req.params.id);
+  const status = String(req.body?.status ?? '');
+  if (!['pending', 'resolved', 'dismissed'].includes(status)) {
+    res.status(400).json({ error: 'حالة الطلب غير صالحة.' });
+    return;
+  }
+  const existing = db.prepare(`SELECT id, requester_name, role FROM recovery_requests WHERE id = ?`).get(id) as
+    | { id: string; requester_name: string; role: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'الطلب غير موجود.' });
+    return;
+  }
+  const adminNote =
+    req.body?.admin_note !== undefined ? String(req.body.admin_note).trim().slice(0, 300) || null : null;
+  const resolvedAt = status === 'pending' ? null : nowIso();
+  const resolvedBy = status === 'pending' ? null : req.user!.id;
+
+  db.prepare(
+    `UPDATE recovery_requests
+     SET status = ?, admin_note = COALESCE(?, admin_note), resolved_at = ?, resolved_by = ?
+     WHERE id = ?`
+  ).run(status, adminNote, resolvedAt, resolvedBy, id);
+
+  logAudit({
+    actorUserId: req.user!.id,
+    actorName: req.user!.full_name,
+    actorRole: 'admin',
+    action:
+      status === 'resolved'
+        ? 'معالجة طلب استعادة رمز'
+        : status === 'dismissed'
+        ? 'رفض طلب استعادة رمز'
+        : 'إعادة فتح طلب استعادة رمز',
+    targetType: 'recovery_request',
+    targetId: id,
+    details: { requester_name: existing.requester_name, role: existing.role },
+  });
+
+  res.json({ ok: true });
+});
+
 adminRouter.get('/settings', (_req, res) => {
   const recordingsCount = (
     db.prepare(`SELECT COUNT(*) AS c FROM media_files WHERE kind = 'recitation_audio' AND deleted_at IS NULL`).get() as {
@@ -1479,6 +1546,10 @@ adminRouter.get('/settings', (_req, res) => {
     school_name: getConfig('school_name') ?? 'متوسطة الجزيرة',
     school_subtitle: getConfig('school_subtitle') ?? 'منصة التعليم والاختبارات الإلكترونية',
     recording_retention_days: Number(getConfig('recording_retention_days') ?? '180'),
+    maintenance_mode: getConfig('maintenance_mode') === '1',
+    maintenance_message:
+      getConfig('maintenance_message') ??
+      'نعمل حالياً على بعض التحسينات والتحديثات لتقديم تجربة أفضل لكم. انتظرونا قريباً بإذن الله!',
     recordings_count: recordingsCount,
     recordings_size_bytes: recordingsSize,
   });
@@ -1491,14 +1562,28 @@ adminRouter.patch('/settings', (req: AuthedRequest, res) => {
     const days = Math.max(7, Math.min(3650, Math.floor(Number(req.body.recording_retention_days) || 180)));
     setConfig('recording_retention_days', String(days));
   }
+  const prevMaintenance = getConfig('maintenance_mode') === '1';
+  if (typeof req.body?.maintenance_mode === 'boolean') {
+    setConfig('maintenance_mode', req.body.maintenance_mode ? '1' : '0');
+  }
+  if (typeof req.body?.maintenance_message === 'string') {
+    const msg = req.body.maintenance_message.trim().slice(0, 400);
+    if (msg) setConfig('maintenance_message', msg);
+  }
+  const nextMaintenance = getConfig('maintenance_mode') === '1';
   logAudit({
     actorUserId: req.user!.id,
     actorName: req.user!.full_name,
     actorRole: 'admin',
-    action: 'تحديث إعدادات المدرسة وسياسة الاحتفاظ بالتسجيلات',
+    action:
+      prevMaintenance !== nextMaintenance
+        ? nextMaintenance
+          ? 'تفعيل وضع الصيانة للموقع'
+          : 'إيقاف وضع الصيانة وإعادة تشغيل الموقع'
+        : 'تحديث إعدادات المدرسة وسياسة الاحتفاظ بالتسجيلات',
     targetType: 'settings',
   });
-  res.json({ ok: true });
+  res.json({ ok: true, maintenance_mode: nextMaintenance });
 });
 
 adminRouter.post('/recordings/cleanup', (req: AuthedRequest, res) => {

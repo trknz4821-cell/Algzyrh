@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { ArrowRight, GraduationCap, Shield, Users } from 'lucide-react';
 import { apiRequest } from '../api';
-import { Banner, BrandMark, Button, Field, Input, ThemeToggleButton } from './Ui';
+import { Banner, BrandMark, Button, Field, Input, Modal, Select, Textarea, ThemeToggleButton } from './Ui';
 
 interface LoginViewProps {
   role: 'teacher' | 'student' | 'admin';
@@ -25,6 +25,12 @@ export function LoginView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [recoveryName, setRecoveryName] = useState('');
+  const [recoveryClass, setRecoveryClass] = useState('');
+  const [recoveryNote, setRecoveryNote] = useState('');
+  const [recoveryLoading, setRecoveryLoading] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
 
   const needsAdminSetup = role === 'admin' && !adminConfigured;
 
@@ -80,6 +86,32 @@ export function LoginView({
       setError(err instanceof Error ? err.message : 'تعذر تسجيل الدخول.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleRecoverySubmit(e: FormEvent) {
+    e.preventDefault();
+    setRecoveryError(null);
+    setRecoveryLoading(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; message: string }>('/api/auth/recovery-request', {
+        method: 'POST',
+        body: JSON.stringify({
+          role: role === 'teacher' ? 'teacher' : 'student',
+          requester_name: recoveryName,
+          class_label: recoveryClass,
+          contact_note: recoveryNote,
+        }),
+      });
+      setRecoveryOpen(false);
+      setRecoveryName('');
+      setRecoveryClass('');
+      setRecoveryNote('');
+      setInfo(res.message);
+    } catch (err) {
+      setRecoveryError(err instanceof Error ? err.message : 'تعذر إرسال طلب استعادة الرمز.');
+    } finally {
+      setRecoveryLoading(false);
     }
   }
 
@@ -221,20 +253,72 @@ export function LoginView({
                 <span>هل فقدت رمز الدخول؟</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    setInfo(
-                      'لاستعادة الدخول بشكل آمن، تواصل مع مدير متوسطة الجزيرة لإعادة إصدار رمز جديد لك وإلغاء الرمز السابق فوراً.'
-                    )
-                  }
+                  onClick={() => {
+                    setRecoveryError(null);
+                    setRecoveryOpen(true);
+                  }}
                   className="text-[#0B6B53] dark:text-[#22A07E] font-medium hover:underline cursor-pointer"
                 >
-                  آلية استعادة الدخول
+                  طلب استعادة الرمز من الإدارة
                 </button>
               </div>
             )}
           </div>
         </div>
       </div>
+
+      <Modal
+        open={recoveryOpen && role !== 'admin'}
+        onClose={() => setRecoveryOpen(false)}
+        title={role === 'teacher' ? 'طلب استعادة رمز المعلم' : 'طلب استعادة رمز الطالب'}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleRecoverySubmit} className="space-y-4">
+          <p className="text-xs leading-relaxed text-[#52606D] dark:text-[#93A1B1]">
+            أرسل بياناتك إلى إدارة {schoolName} وسيظهر طلبك لديهم لإعادة إصدار رمز دخول جديد لك.
+          </p>
+          {recoveryError && <Banner type="error" message={recoveryError} onClose={() => setRecoveryError(null)} />}
+          <Field label="الاسم الكامل">
+            <Input
+              value={recoveryName}
+              onChange={(e) => setRecoveryName(e.target.value)}
+              placeholder={role === 'teacher' ? 'مثال: أ. محمد العتيبي' : 'مثال: خالد أحمد الشمري'}
+              maxLength={80}
+              required
+            />
+          </Field>
+          {role === 'student' && (
+            <Field label="الصف الدراسي (اختياري)">
+              <Select value={recoveryClass} onChange={(e) => setRecoveryClass(e.target.value)}>
+                <option value="">غير محدد</option>
+                <option value="الصف الأول">الصف الأول</option>
+                <option value="الصف الثاني">الصف الثاني</option>
+                <option value="الصف الثالث">الصف الثالث</option>
+                <option value="الصف الرابع">الصف الرابع</option>
+                <option value="الصف الخامس">الصف الخامس</option>
+                <option value="الصف السادس">الصف السادس</option>
+              </Select>
+            </Field>
+          )}
+          <Field label="وسيلة تواصل أو ملاحظة للإدارة (اختياري)">
+            <Textarea
+              value={recoveryNote}
+              onChange={(e) => setRecoveryNote(e.target.value)}
+              placeholder="مثال: رقم الجوال أو سبب فقدان الرمز"
+              rows={3}
+              maxLength={300}
+            />
+          </Field>
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <Button type="button" variant="secondary" onClick={() => setRecoveryOpen(false)}>
+              إلغاء
+            </Button>
+            <Button type="submit" disabled={recoveryLoading}>
+              {recoveryLoading ? 'جارٍ الإرسال...' : 'إرسال الطلب للإدارة'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Side Visual Column */}
       <div className="hidden lg:block lg:col-span-6 relative overflow-hidden bg-[#121A23]">
