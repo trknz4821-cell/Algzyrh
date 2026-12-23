@@ -199,7 +199,6 @@ function AppInner() {
           onRetry={() => {
             loadSession(false);
           }}
-          onOpenAdmin={() => selectPortal('admin')}
         />
       );
     }
@@ -269,7 +268,6 @@ function AppInner() {
         onRetry={() => {
           loadSession(false);
         }}
-        onOpenAdmin={() => selectPortal('admin')}
       />
     );
   }

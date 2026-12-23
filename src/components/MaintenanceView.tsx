@@ -1,4 +1,4 @@
-import { Clock, RefreshCw, Shield, Wrench } from 'lucide-react';
+import { Clock, RefreshCw, Wrench } from 'lucide-react';
 import { BrandMark, Button, ThemeToggleButton } from './Ui';
 
 interface MaintenanceViewProps {
@@ -6,7 +6,6 @@ interface MaintenanceViewProps {
   schoolSubtitle: string;
   message: string;
   onRetry: () => void;
-  onOpenAdmin: () => void;
 }
 
 export function MaintenanceView({
@@ -14,7 +13,6 @@ export function MaintenanceView({
   schoolSubtitle,
   message,
   onRetry,
-  onOpenAdmin,
 }: MaintenanceViewProps) {
   return (
     <div className="min-h-dvh flex flex-col bg-[#F6F7F9] dark:bg-[#0B1117] text-[#111820] dark:text-[#EDF1F5]">
@@ -61,18 +59,8 @@ export function MaintenanceView({
       </main>
 
       <footer className="border-t border-[#DCE2E8] dark:border-[#23303F] bg-white dark:bg-[#0E141B] safe-pb">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#616E7C] dark:text-[#8899A8]">
-          <span>
-            © {new Date().getFullYear()} {schoolName} — {schoolSubtitle}
-          </span>
-          <button
-            type="button"
-            onClick={onOpenAdmin}
-            className="inline-flex items-center gap-1.5 text-[#52606D] dark:text-[#93A1B1] hover:text-[#0B6B53] dark:hover:text-[#22A07E] font-medium transition-colors cursor-pointer"
-          >
-            <Shield className="w-3.5 h-3.5" />
-            <span>دخول إدارة المدرسة</span>
-          </button>
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4 text-center text-xs text-[#616E7C] dark:text-[#8899A8]">
+          © {new Date().getFullYear()} {schoolName} — {schoolSubtitle}
         </div>
       </footer>
     </div>
