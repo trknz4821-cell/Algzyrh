@@ -7,6 +7,7 @@ import {
   Database,
   FileSpreadsheet,
   FileText,
+  FolderOpen,
   LayoutDashboard,
   Mic,
   Plus,
@@ -19,8 +20,9 @@ import {
 import { apiRequest, uploadMediaFile } from '../api';
 import type { AuthUser, ClassItem, NotificationItem, QuestionType, SubjectItem } from '../types';
 import { exportRowsToExcel } from '../utils/excel';
-import { PortalShell, type NavItem } from './PortalShell';
+import { PortalShell, type NavGroup } from './PortalShell';
 import { PrintCardsModal } from './PrintCardsModal';
+import { SectionsView } from './SectionsView';
 import {
   Banner,
   Button,
@@ -322,27 +324,54 @@ export function TeacherPortal({
     }
   }, [activeTab, activeClass.id, loadDashboard, loadExams, loadAssignments, loadRecitations, loadBank, loadGradebook]);
 
-  const navItems: NavItem[] = [
-    { id: 'home', label: 'الرئيسية', icon: LayoutDashboard },
-    { id: 'classes', label: 'طلاب الفصل', icon: Users },
-    { id: 'exams', label: 'الاختبارات', icon: ClipboardCheck },
-    { id: 'assignments', label: 'الواجبات', icon: FileText },
+  const navGroups: NavGroup[] = [
     {
-      id: 'recitations',
-      label: 'التسميع الصوتي',
-      icon: Mic,
-      badge: dashboard?.stats.pendingRecitationsCount ?? 0,
+      id: 'today',
+      label: 'اليوم',
+      items: [
+        { id: 'home', label: 'الرئيسية', icon: LayoutDashboard, keywords: 'ملخص لوحة' },
+        {
+          id: 'notifications',
+          label: 'الإشعارات',
+          icon: Bell,
+          badge: dashboard?.stats.unreadNotifications ?? 0,
+          keywords: 'تنبيهات رسائل',
+        },
+      ],
     },
-    { id: 'bank', label: 'بنك الأسئلة', icon: Database },
-    { id: 'grades', label: 'النتائج والدرجات', icon: BookOpen },
-    { id: 'reports', label: 'التقارير', icon: FileSpreadsheet },
     {
-      id: 'notifications',
-      label: 'الإشعارات',
-      icon: Bell,
-      badge: dashboard?.stats.unreadNotifications ?? 0,
+      id: 'teaching',
+      label: 'التعليم والتقييم',
+      items: [
+        { id: 'exams', label: 'الاختبارات', icon: ClipboardCheck, keywords: 'اختبار تصحيح اسئلة' },
+        { id: 'assignments', label: 'الواجبات', icon: FileText, keywords: 'واجب تسليم ملف' },
+        {
+          id: 'recitations',
+          label: 'التسميع الصوتي',
+          icon: Mic,
+          badge: dashboard?.stats.pendingRecitationsCount ?? 0,
+          keywords: 'تلاوة قران صوت',
+        },
+        { id: 'bank', label: 'بنك الأسئلة', icon: Database, keywords: 'سؤال حفظ' },
+        { id: 'classes', label: 'طلاب الفصل', icon: Users, keywords: 'اسماء طلاب كشف' },
+      ],
     },
-    { id: 'settings', label: 'الإعدادات', icon: Settings },
+    {
+      id: 'tracking',
+      label: 'المتابعة والمحتوى',
+      items: [
+        { id: 'grades', label: 'النتائج والدرجات', icon: BookOpen, keywords: 'درجة كشف' },
+        { id: 'reports', label: 'التقارير', icon: FileSpreadsheet, keywords: 'اكسل طباعة تصدير' },
+        { id: 'sections', label: 'الأقسام', icon: FolderOpen, keywords: 'محتوى اعلانات صفحات' },
+      ],
+    },
+    {
+      id: 'account',
+      label: 'الحساب',
+      collapsible: true,
+      defaultOpen: false,
+      items: [{ id: 'settings', label: 'الإعدادات', icon: Settings, keywords: 'خروج اجهزة' }],
+    },
   ];
 
   const teacherClasses = user.classes ?? [];
@@ -546,11 +575,32 @@ export function TeacherPortal({
     <>
       <PortalShell
         schoolName={schoolName}
-        roleLabel="لوحة المعلم"
+        roleLabel="بوابة المعلم"
         userName={user.full_name}
         contextSubtitle={`${activeClass.name_ar} · ${subjects.find((s) => s.id === selectedSubjectId)?.name_ar ?? ''}`}
-        navItems={navItems}
+        navGroups={navGroups}
         activeTab={activeTab}
+        searchPlaceholder="ابحث عن أداة أو قسم..."
+        sidebarTopSlot={
+          <div className="p-2.5 rounded-lg bg-[#F4F6F8] dark:bg-[#0E151D] flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="text-[11px] text-[#616E7C] dark:text-[#8899A8]">الفصل النشط</p>
+              <p className="text-xs font-bold text-[#111820] dark:text-[#EDF1F5] truncate">
+                {activeClass.name_ar}
+              </p>
+            </div>
+            {user.classes.length > 1 && (
+              <button
+                type="button"
+                onClick={onSwitchClass}
+                className="inline-flex items-center gap-1 px-2.5 min-h-[30px] rounded-md text-[11px] font-bold bg-white dark:bg-[#121A23] text-[#0B6B53] dark:text-[#34D399] border border-[#DCE2E8] dark:border-[#23303F] hover:bg-[#EFF2F5] dark:hover:bg-[#18222E] cursor-pointer shrink-0"
+              >
+                <ArrowRightLeft className="w-3 h-3" />
+                <span>تبديل</span>
+              </button>
+            )}
+          </div>
+        }
         onSelectTab={(t) => {
           setBanner(null);
           setExamDetail(null);
@@ -560,9 +610,9 @@ export function TeacherPortal({
         }}
         headerActions={
           user.classes.length > 1 ? (
-            <Button variant="secondary" onClick={onSwitchClass}>
+            <Button variant="secondary" className="lg:hidden" onClick={onSwitchClass}>
               <ArrowRightLeft className="w-4 h-4" />
-              <span className="hidden sm:inline">تبديل الفصل ({activeClass.short_name})</span>
+              <span className="hidden sm:inline">{activeClass.short_name}</span>
             </Button>
           ) : undefined
         }
@@ -1228,6 +1278,11 @@ export function TeacherPortal({
               </div>
             )}
           </div>
+        )}
+
+        {/* ================= CUSTOM SECTIONS ================= */}
+        {activeTab === 'sections' && (
+          <SectionsView classes={user.classes} onBanner={setBanner} />
         )}
 
         {/* ================= SETTINGS ================= */}

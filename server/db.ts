@@ -6,6 +6,7 @@ import {
   ALL_CLASSES_BATCH_LABEL,
   ALL_CLASSES_STUDENT_USER_ID,
   ALL_CLASSES_TEACHER_USER_ID,
+  ALL_SCHOOL_ADMIN_PERMISSIONS,
   MAX_STUDENTS_PER_CLASS,
   isPlaceholderAccountName,
   maskAccessCode,
@@ -131,7 +132,7 @@ function initSchema() {
       class_label TEXT,
       contact_note TEXT,
       ip_addr TEXT,
-      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'resolved', 'dismissed')),
+      status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'reviewing', 'pending', 'resolved', 'dismissed')),
       admin_note TEXT,
       created_at TEXT NOT NULL,
       resolved_at TEXT,
@@ -139,6 +140,78 @@ function initSchema() {
     );
 
     CREATE INDEX IF NOT EXISTS idx_recovery_requests_status ON recovery_requests(status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS system_admins (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      full_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS school_admins (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      full_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      permissions_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'suspended')),
+      created_by TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS custom_sections (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT,
+      icon_key TEXT NOT NULL DEFAULT 'folder',
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      is_visible INTEGER NOT NULL DEFAULT 1,
+      view_scope TEXT NOT NULL DEFAULT 'all' CHECK (view_scope IN ('all', 'teachers', 'students', 'admins', 'classes')),
+      allowed_class_ids_json TEXT NOT NULL DEFAULT '[]',
+      edit_scope TEXT NOT NULL DEFAULT 'school_admin' CHECK (edit_scope IN ('sysadmin', 'school_admin', 'teachers')),
+      created_by_role TEXT,
+      created_by_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS section_pages (
+      id TEXT PRIMARY KEY,
+      section_id TEXT NOT NULL REFERENCES custom_sections(id) ON DELETE CASCADE,
+      parent_page_id TEXT REFERENCES section_pages(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      summary TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      is_visible INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_section_pages_section ON section_pages(section_id, sort_order ASC);
+
+    CREATE TABLE IF NOT EXISTS section_blocks (
+      id TEXT PRIMARY KEY,
+      section_id TEXT NOT NULL REFERENCES custom_sections(id) ON DELETE CASCADE,
+      page_id TEXT REFERENCES section_pages(id) ON DELETE SET NULL,
+      block_type TEXT NOT NULL CHECK (block_type IN ('text', 'image', 'link', 'file')),
+      title TEXT,
+      body TEXT,
+      url TEXT,
+      file_id TEXT REFERENCES media_files(id) ON DELETE SET NULL,
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      is_visible INTEGER NOT NULL DEFAULT 1,
+      created_by_role TEXT,
+      created_by_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_section_blocks_section ON section_blocks(section_id, sort_order ASC);
 
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
@@ -357,6 +430,68 @@ function initSchema() {
 
 initSchema();
 
+function ensureColumn(table: string, column: string, definitionSql: string): void {
+  const cols = db.prepare(`PRAGMA table_info('${table}')`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definitionSql};`);
+  }
+}
+
+ensureColumn('sessions', 'principal_type', 'TEXT');
+ensureColumn('sessions', 'principal_id', 'TEXT');
+ensureColumn('recovery_requests', 'reason', 'TEXT');
+ensureColumn('recovery_requests', 'matched_user_id', 'TEXT');
+ensureColumn('recovery_requests', 'identity_verified', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('recovery_requests', 'resolution_action', 'TEXT');
+
+// Non-destructively widen legacy CHECK constraint on recovery_requests.status so 'new' & 'reviewing' are accepted
+const recTableMeta = db
+  .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'recovery_requests'`)
+  .get() as { sql: string } | undefined;
+if (recTableMeta?.sql && !recTableMeta.sql.includes("'reviewing'")) {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.exec(`
+      CREATE TABLE recovery_requests_new (
+        id TEXT PRIMARY KEY,
+        role TEXT NOT NULL CHECK (role IN ('teacher', 'student')),
+        requester_name TEXT NOT NULL,
+        class_label TEXT,
+        reason TEXT,
+        contact_note TEXT,
+        ip_addr TEXT,
+        status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'reviewing', 'pending', 'resolved', 'dismissed')),
+        matched_user_id TEXT,
+        identity_verified INTEGER NOT NULL DEFAULT 0,
+        resolution_action TEXT,
+        admin_note TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT,
+        resolved_by TEXT REFERENCES users(id) ON DELETE SET NULL
+      );
+      INSERT INTO recovery_requests_new (
+        id, role, requester_name, class_label, reason, contact_note, ip_addr, status,
+        matched_user_id, identity_verified, resolution_action, admin_note, created_at, resolved_at, resolved_by
+      )
+      SELECT
+        id, role, requester_name, class_label, reason, contact_note, ip_addr,
+        CASE WHEN status = 'pending' THEN 'new' ELSE status END,
+        matched_user_id, COALESCE(identity_verified, 0), resolution_action, admin_note, created_at, resolved_at, resolved_by
+      FROM recovery_requests;
+      DROP TABLE recovery_requests;
+      ALTER TABLE recovery_requests_new RENAME TO recovery_requests;
+      CREATE INDEX IF NOT EXISTS idx_recovery_requests_status ON recovery_requests(status, created_at DESC);
+    `);
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
 export function nowIso(): string {
   return new Date().toISOString();
 }
@@ -491,12 +626,97 @@ function seedCoreData(): void {
   if (!getConfig('school_name')) setConfig('school_name', 'متوسطة الجزيرة');
   if (!getConfig('school_subtitle')) setConfig('school_subtitle', 'منصة التعليم والاختبارات الإلكترونية');
   if (!getConfig('recording_retention_days')) setConfig('recording_retention_days', '180');
-  if (getConfig('maintenance_mode') === null) setConfig('maintenance_mode', '1');
+  if (getConfig('maintenance_mode') === null) setConfig('maintenance_mode', '0');
   if (!getConfig('maintenance_message')) {
     setConfig(
       'maintenance_message',
       'نعمل حالياً على بعض التحسينات والتحديثات لتقديم تجربة أفضل لكم. انتظرونا قريباً بإذن الله!'
     );
+  }
+
+  // One-time v2 upgrade: open platform from previous pause so new separated portals & CMS can be tested
+  // (maintenance mode toggle remains fully preserved inside System Admin settings).
+  if (getConfig('v2_roles_sections_migrated_v1') !== '1') {
+    setConfig('maintenance_mode', '0');
+    const legacyAdminHash = getConfig('admin_password_hash');
+    const existingSchoolAdmins = (db.prepare(`SELECT COUNT(*) AS c FROM school_admins`).get() as { c: number }).c;
+    if (legacyAdminHash && legacyAdminHash.startsWith('scrypt:') && existingSchoolAdmins === 0) {
+      const tNow = nowIso();
+      db.prepare(
+        `INSERT OR IGNORE INTO school_admins (id, username, full_name, password_hash, permissions_json, status, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', 'migration', ?, ?)`
+      ).run(
+        'school-admin-default',
+        'school',
+        'إدارة متوسطة الجزيرة',
+        legacyAdminHash,
+        JSON.stringify(ALL_SCHOOL_ADMIN_PERMISSIONS),
+        tNow,
+        tNow
+      );
+    }
+    setConfig('v2_roles_sections_migrated_v1', '1');
+  }
+
+  // Seed 3 starter custom sections once (fully editable/hideable/deletable without code changes)
+  if (getConfig('custom_sections_seeded_v1') !== '1') {
+    const existingSecCount = (db.prepare(`SELECT COUNT(*) AS c FROM custom_sections`).get() as { c: number }).c;
+    if (existingSecCount === 0) {
+      const tNow = nowIso();
+      const insSec = db.prepare(
+        `INSERT INTO custom_sections
+         (id, slug, title, description, icon_key, sort_order, is_visible, view_scope, allowed_class_ids_json, edit_scope, created_by_role, created_by_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, '[]', ?, 'sysadmin', 'seed', ?, ?)`
+      );
+      insSec.run(
+        'sec-announcements',
+        'announcements',
+        'قسم الإعلانات المدرسية',
+        'أخبار المدرسة والتعميمات والمواعيد المهمة للطلاب والمعلمين.',
+        'megaphone',
+        1,
+        'all',
+        'school_admin',
+        tNow,
+        tNow
+      );
+      insSec.run(
+        'sec-activities',
+        'activities',
+        'قسم الأنشطة الطلابية',
+        'المسابقات والمبادرات والأنشطة اللاصفية وملفاتها.',
+        'sparkles',
+        2,
+        'all',
+        'teachers',
+        tNow,
+        tNow
+      );
+      insSec.run(
+        'sec-quran',
+        'quran',
+        'قسم القرآن الكريم',
+        'خطط الحفظ والمراجعة ومقاطع التلاوة والملفات الإرشادية.',
+        'book',
+        3,
+        'all',
+        'teachers',
+        tNow,
+        tNow
+      );
+      db.prepare(
+        `INSERT INTO section_blocks
+         (id, section_id, page_id, block_type, title, body, url, file_id, sort_order, is_visible, created_by_role, created_by_id, created_at, updated_at)
+         VALUES (?, 'sec-announcements', NULL, 'text', ?, ?, NULL, NULL, 1, 1, 'sysadmin', 'seed', ?, ?)`
+      ).run(
+        'blk-welcome-announcement',
+        'مرحباً بكم في منصة متوسطة الجزيرة',
+        'يمكن لمدير النظام وإدارة المدرسة إضافة وتعديل وحذف أي قسم أو محتوى أو صفحة فرعية من لوحة التحكم دون الحاجة لتعديل البرمجة.',
+        tNow,
+        tNow
+      );
+    }
+    setConfig('custom_sections_seeded_v1', '1');
   }
 
   // 2. Ensure Admin user record exists (credentials claimed on first run or overridden by ADMIN_PASSCODE env var)

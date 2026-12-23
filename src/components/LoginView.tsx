@@ -1,12 +1,13 @@
 import { useState, type FormEvent } from 'react';
-import { ArrowRight, GraduationCap, Shield, Users } from 'lucide-react';
+import { ArrowRight, GraduationCap, Shield, ShieldCheck, Users } from 'lucide-react';
 import { apiRequest } from '../api';
 import { Banner, BrandMark, Button, Field, Input, Modal, Select, Textarea, ThemeToggleButton } from './Ui';
 
 interface LoginViewProps {
-  role: 'teacher' | 'student' | 'admin';
+  role: 'teacher' | 'student' | 'admin' | 'sysadmin';
   schoolName: string;
   adminConfigured: boolean;
+  sysAdminConfigured?: boolean;
   onBack: () => void;
   onAuthenticated: () => Promise<void>;
 }
@@ -15,42 +16,66 @@ export function LoginView({
   role,
   schoolName,
   adminConfigured,
+  sysAdminConfigured = true,
   onBack,
   onAuthenticated,
 }: LoginViewProps) {
   const [code, setCode] = useState('');
+  const [username, setUsername] = useState(role === 'sysadmin' ? 'sysadmin' : role === 'admin' ? 'school' : '');
+  const [fullName, setFullName] = useState(role === 'sysadmin' ? 'مدير النظام' : role === 'admin' ? 'إدارة المدرسة' : '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [rememberMe, setRememberMe] = useState(role !== 'admin');
+  const [rememberMe, setRememberMe] = useState(role === 'teacher' || role === 'student');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [recoveryName, setRecoveryName] = useState('');
   const [recoveryClass, setRecoveryClass] = useState('');
+  const [recoveryReason, setRecoveryReason] = useState('');
   const [recoveryNote, setRecoveryNote] = useState('');
   const [recoveryLoading, setRecoveryLoading] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
 
-  const needsAdminSetup = role === 'admin' && !adminConfigured;
+  const isStaffLogin = role === 'admin' || role === 'sysadmin';
+  const needsSchoolAdminSetup = role === 'admin' && !adminConfigured;
+  const needsSysAdminSetup = role === 'sysadmin' && !sysAdminConfigured;
+  const needsSetup = needsSchoolAdminSetup || needsSysAdminSetup;
+
+  const badgeLabel =
+    role === 'teacher'
+      ? 'بوابة المعلمين'
+      : role === 'student'
+      ? 'بوابة الطلاب'
+      : role === 'sysadmin'
+      ? 'بوابة مدير النظام'
+      : 'إدارة المدرسة';
 
   const title =
     role === 'teacher'
       ? 'بوابة دخول المعلمين'
       : role === 'student'
       ? 'بوابة دخول الطلاب'
-      : needsAdminSetup
-      ? 'إعداد كلمة مرور إدارة المدرسة'
-      : 'بوابة إدارة المدرسة';
+      : role === 'sysadmin'
+      ? needsSysAdminSetup
+        ? 'إعداد حساب مدير النظام'
+        : 'دخول مدير النظام'
+      : needsSchoolAdminSetup
+      ? 'إعداد حساب إدارة المدرسة'
+      : 'دخول إدارة المدرسة';
 
   const subtitle =
     role === 'teacher'
       ? 'أدخل رمز المعلم المكوّن من 5 أرقام فقط للوصول إلى فصولك ومهامك.'
       : role === 'student'
       ? 'أدخل رمز الطالب المكوّن من 5 أرقام فقط للوصول إلى اختباراتك وواجباتك وتسميعاتك.'
-      : needsAdminSetup
-      ? 'لم تُضبط كلمة مرور المدير بعد. اختر كلمة مرور قوية لتأمين لوحة الإدارة وإدارة الرموز.'
-      : 'أدخل كلمة مرور مدير المدرسة لإدارة الحسابات والرموز والفصول والتقارير.';
+      : role === 'sysadmin'
+      ? needsSysAdminSetup
+        ? 'أنشئ حساب مدير النظام للتحكم في إعدادات المنصة الأساسية وحسابات إدارة المدرسة والأقسام.'
+        : 'هذه الصفحة مخصصة لمدير النظام فقط للتحكم في الإعدادات الأساسية وصلاحيات إدارة المدرسة.'
+      : needsSchoolAdminSetup
+      ? 'لم يُضبط حساب إدارة المدرسة بعد. أنشئ اسم المستخدم وكلمة المرور للبدء.'
+      : 'أدخل اسم المستخدم وكلمة المرور الخاصة بحساب إدارة المدرسة.';
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -58,16 +83,40 @@ export function LoginView({
     setInfo(null);
     setLoading(true);
     try {
-      if (role === 'admin') {
-        if (needsAdminSetup) {
-          await apiRequest('/api/auth/admin/setup', {
+      if (role === 'sysadmin') {
+        if (needsSysAdminSetup) {
+          await apiRequest('/api/auth/sysadmin/setup', {
             method: 'POST',
-            body: JSON.stringify({ password, confirmPassword, rememberMe }),
+            body: JSON.stringify({
+              username: username.trim(),
+              full_name: fullName.trim() || 'مدير النظام',
+              password,
+              confirmPassword,
+              rememberMe,
+            }),
           });
         } else {
-          await apiRequest('/api/auth/admin/login', {
+          await apiRequest('/api/auth/sysadmin/login', {
             method: 'POST',
-            body: JSON.stringify({ password, rememberMe }),
+            body: JSON.stringify({ username: username.trim(), password, rememberMe }),
+          });
+        }
+      } else if (role === 'admin') {
+        if (needsSchoolAdminSetup) {
+          await apiRequest('/api/auth/school-admin/setup', {
+            method: 'POST',
+            body: JSON.stringify({
+              username: username.trim(),
+              full_name: fullName.trim() || 'إدارة المدرسة',
+              password,
+              confirmPassword,
+              rememberMe,
+            }),
+          });
+        } else {
+          await apiRequest('/api/auth/school-admin/login', {
+            method: 'POST',
+            body: JSON.stringify({ username: username.trim(), password, rememberMe }),
           });
         }
       } else if (role === 'teacher') {
@@ -100,12 +149,14 @@ export function LoginView({
           role: role === 'teacher' ? 'teacher' : 'student',
           requester_name: recoveryName,
           class_label: recoveryClass,
+          reason: recoveryReason,
           contact_note: recoveryNote,
         }),
       });
       setRecoveryOpen(false);
       setRecoveryName('');
       setRecoveryClass('');
+      setRecoveryReason('');
       setRecoveryNote('');
       setInfo(res.message);
     } catch (err) {
@@ -142,23 +193,23 @@ export function LoginView({
             </div>
 
             {/* Standalone portal indicator */}
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 mb-3 rounded-lg bg-[#0B6B53]/10 dark:bg-[#22A07E]/15 text-[#0B6B53] dark:text-[#22A07E] text-xs font-semibold">
+            <div
+              className={`inline-flex items-center gap-2 px-3 py-1.5 mb-3 rounded-lg text-xs font-semibold ${
+                role === 'sysadmin'
+                  ? 'bg-[#1D4ED8]/10 dark:bg-[#60A5FA]/15 text-[#1D4ED8] dark:text-[#60A5FA]'
+                  : 'bg-[#0B6B53]/10 dark:bg-[#22A07E]/15 text-[#0B6B53] dark:text-[#22A07E]'
+              }`}
+            >
               {role === 'teacher' ? (
-                <>
-                  <Users className="w-4 h-4 shrink-0" />
-                  <span>بوابة المعلمين</span>
-                </>
+                <Users className="w-4 h-4 shrink-0" />
               ) : role === 'student' ? (
-                <>
-                  <GraduationCap className="w-4 h-4 shrink-0" />
-                  <span>بوابة الطلاب</span>
-                </>
+                <GraduationCap className="w-4 h-4 shrink-0" />
+              ) : role === 'sysadmin' ? (
+                <ShieldCheck className="w-4 h-4 shrink-0" />
               ) : (
-                <>
-                  <Shield className="w-4 h-4 shrink-0" />
-                  <span>بوابة الإدارة</span>
-                </>
+                <Shield className="w-4 h-4 shrink-0" />
               )}
+              <span>{badgeLabel}</span>
             </div>
 
             <h1 className="text-2xl font-display font-bold text-[#111820] dark:text-[#EDF1F5]">{title}</h1>
@@ -168,7 +219,7 @@ export function LoginView({
               {error && <Banner type="error" message={error} onClose={() => setError(null)} />}
               {info && <Banner type="info" message={info} onClose={() => setInfo(null)} />}
 
-              {role !== 'admin' ? (
+              {!isStaffLogin ? (
                 <Field
                   label={role === 'teacher' ? 'رمز المعلم (5 أرقام)' : 'رمز الطالب (5 أرقام)'}
                   hint="أرقام فقط من 5 خانات — لا تظهر أسماء أصحاب الرموز عند المحاولة، والحساب محمي من المحاولات المتكررة."
@@ -198,19 +249,45 @@ export function LoginView({
               ) : (
                 <>
                   <Field
-                    label="كلمة مرور المدير"
-                    hint={needsAdminSetup ? 'يجب أن لا تقل عن 8 أحرف أو أرقام' : undefined}
+                    label="اسم المستخدم"
+                    hint={needsSetup ? 'أحرف إنجليزية أو أرقام (3 أحرف على الأقل).' : undefined}
+                  >
+                    <Input
+                      type="text"
+                      dir="ltr"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder={role === 'sysadmin' ? 'sysadmin' : 'school'}
+                      autoComplete="username"
+                      spellCheck={false}
+                      required
+                    />
+                  </Field>
+                  {needsSetup && (
+                    <Field label="الاسم الظاهر">
+                      <Input
+                        type="text"
+                        value={fullName}
+                        onChange={(e) => setFullName(e.target.value)}
+                        placeholder={role === 'sysadmin' ? 'مدير النظام' : 'إدارة المدرسة'}
+                        required
+                      />
+                    </Field>
+                  )}
+                  <Field
+                    label={role === 'sysadmin' ? 'كلمة مرور مدير النظام' : 'كلمة مرور إدارة المدرسة'}
+                    hint={needsSetup ? 'يجب أن لا تقل عن 8 أحرف أو أرقام.' : undefined}
                   >
                     <Input
                       type="password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="••••••••"
-                      autoComplete={needsAdminSetup ? 'new-password' : 'current-password'}
+                      autoComplete={needsSetup ? 'new-password' : 'current-password'}
                       required
                     />
                   </Field>
-                  {needsAdminSetup && (
+                  {needsSetup && (
                     <Field label="تأكيد كلمة المرور">
                       <Input
                         type="password"
@@ -233,7 +310,7 @@ export function LoginView({
                   className="mt-0.5 w-4 h-4 accent-[#0B6B53] rounded cursor-pointer"
                 />
                 <span className="text-xs leading-relaxed text-[#52606D] dark:text-[#93A1B1]">
-                  {role === 'admin'
+                  {isStaffLogin
                     ? 'إبقاء الجلسة مفتوحة على هذا الجهاز الشخصي.'
                     : 'تذكرني والبقاء مسجلاً على هذا الجهاز (جلسة آمنة دون حفظ الرمز في المتصفح). ألغِ التحديد إذا كان الجهاز مشتركاً.'}
                 </span>
@@ -242,24 +319,24 @@ export function LoginView({
               <Button type="submit" disabled={loading} className="w-full min-h-[46px] text-base">
                 {loading
                   ? 'جارٍ التحقق...'
-                  : needsAdminSetup
-                  ? 'حفظ كلمة المرور والدخول'
+                  : needsSetup
+                  ? 'حفظ البيانات والدخول'
                   : 'تسجيل الدخول'}
               </Button>
             </form>
 
-            {role !== 'admin' && (
+            {!isStaffLogin && (
               <div className="mt-6 pt-5 border-t border-[#DCE2E8] dark:border-[#23303F] flex items-center justify-between text-xs text-[#616E7C] dark:text-[#8899A8]">
-                <span>هل فقدت رمز الدخول؟</span>
+                <span>هل تواجه مشكلة في الدخول؟</span>
                 <button
                   type="button"
                   onClick={() => {
                     setRecoveryError(null);
                     setRecoveryOpen(true);
                   }}
-                  className="text-[#0B6B53] dark:text-[#22A07E] font-medium hover:underline cursor-pointer"
+                  className="text-[#0B6B53] dark:text-[#22A07E] font-bold hover:underline cursor-pointer text-sm"
                 >
-                  طلب استعادة الرمز من الإدارة
+                  نسيت الرمز؟
                 </button>
               </div>
             )}
@@ -268,14 +345,14 @@ export function LoginView({
       </div>
 
       <Modal
-        open={recoveryOpen && role !== 'admin'}
+        open={recoveryOpen && !isStaffLogin}
         onClose={() => setRecoveryOpen(false)}
-        title={role === 'teacher' ? 'طلب استعادة رمز المعلم' : 'طلب استعادة رمز الطالب'}
+        title="طلب استعادة الرمز"
         maxWidth="max-w-md"
       >
         <form onSubmit={handleRecoverySubmit} className="space-y-4">
           <p className="text-xs leading-relaxed text-[#52606D] dark:text-[#93A1B1]">
-            أرسل بياناتك إلى إدارة {schoolName} وسيظهر طلبك لديهم لإعادة إصدار رمز دخول جديد لك.
+            أرسل طلبك إلى إدارة {schoolName}. حرصاً على أمان الحسابات، لا يتم عرض الرمز السري تلقائياً؛ بل تتحقق الإدارة من هويتك ثم تستعيد رمزك أو تصدر لك رمزاً جديداً بأمان.
           </p>
           {recoveryError && <Banner type="error" message={recoveryError} onClose={() => setRecoveryError(null)} />}
           <Field label="الاسم الكامل">
@@ -288,9 +365,9 @@ export function LoginView({
             />
           </Field>
           {role === 'student' && (
-            <Field label="الصف الدراسي (اختياري)">
-              <Select value={recoveryClass} onChange={(e) => setRecoveryClass(e.target.value)}>
-                <option value="">غير محدد</option>
+            <Field label="الفصل الدراسي">
+              <Select value={recoveryClass} onChange={(e) => setRecoveryClass(e.target.value)} required>
+                <option value="">اختر الفصل</option>
                 <option value="الصف الأول">الصف الأول</option>
                 <option value="الصف الثاني">الصف الثاني</option>
                 <option value="الصف الثالث">الصف الثالث</option>
@@ -300,12 +377,20 @@ export function LoginView({
               </Select>
             </Field>
           )}
-          <Field label="وسيلة تواصل أو ملاحظة للإدارة (اختياري)">
+          <Field label="سبب طلب الاستعادة (اختياري)">
+            <Input
+              value={recoveryReason}
+              onChange={(e) => setRecoveryReason(e.target.value)}
+              placeholder="مثال: نسيت الرمز أو تم تغيير الجهاز"
+              maxLength={200}
+            />
+          </Field>
+          <Field label="وسيلة تواصل أو ملاحظة للتحقق من الهوية (اختياري)">
             <Textarea
               value={recoveryNote}
               onChange={(e) => setRecoveryNote(e.target.value)}
-              placeholder="مثال: رقم الجوال أو سبب فقدان الرمز"
-              rows={3}
+              placeholder="مثال: رقم ولي الأمر أو الرقم المدرسي"
+              rows={2}
               maxLength={300}
             />
           </Field>
@@ -314,7 +399,7 @@ export function LoginView({
               إلغاء
             </Button>
             <Button type="submit" disabled={recoveryLoading}>
-              {recoveryLoading ? 'جارٍ الإرسال...' : 'إرسال الطلب للإدارة'}
+              {recoveryLoading ? 'جارٍ الإرسال...' : 'إرسال الطلب لإدارة المدرسة'}
             </Button>
           </div>
         </form>
@@ -333,10 +418,11 @@ export function LoginView({
             صلاحيات واضحة وحماية كاملة لبيانات الفصول والطلاب
           </h2>
           <p className="mt-2 text-sm text-white/85 max-w-md leading-relaxed">
-            لا يتم تخزين رموز الدخول كنص مكشوف في المتصفح. تعتمد المنصة على جلسات آمنة قابلة للإبطال من إدارة المدرسة في أي وقت.
+            تعتمد المنصة على جلسات آمنة وفصل تام بين صلاحيات مدير النظام وإدارة المدرسة والمعلمين والطلاب.
           </p>
         </div>
       </div>
     </div>
   );
 }
+

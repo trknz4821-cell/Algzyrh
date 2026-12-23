@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { type AuthedRequest, requireRole } from '../auth';
+import { type AuthedRequest, requirePermission, requireRole, requireSysAdmin } from '../auth';
 import {
   type CodeType,
   ALL_CLASSES_BATCH_LABEL,
@@ -31,6 +31,21 @@ import {
 
 export const adminRouter = Router();
 adminRouter.use(requireRole('admin'));
+adminRouter.use('/codes', requirePermission('manage_codes'));
+adminRouter.use('/lockouts', requirePermission('manage_codes'));
+adminRouter.use('/recovery-requests', requirePermission('manage_recovery'));
+adminRouter.use('/teachers', requirePermission('manage_teachers'));
+adminRouter.use('/students', requirePermission('manage_students'));
+adminRouter.use('/subjects', (req, res, next) => {
+  if (req.method === 'GET') return next();
+  return requirePermission('manage_structure')(req, res, next);
+});
+adminRouter.use('/tasks-overview', requirePermission('view_tasks'));
+adminRouter.use('/sessions', requirePermission('view_audit'));
+adminRouter.use('/audit-logs', requirePermission('view_audit'));
+adminRouter.use('/settings', requireSysAdmin);
+adminRouter.use('/recordings', requireSysAdmin);
+adminRouter.use('/backup', requireSysAdmin);
 
 // Safe helper to get full class & subject info
 function getClassesList() {
@@ -111,7 +126,9 @@ adminRouter.get('/overview', (_req, res) => {
     .all();
 
   const pendingRecoveryCount = (
-    db.prepare(`SELECT COUNT(*) AS c FROM recovery_requests WHERE status = 'pending'`).get() as { c: number }
+    db.prepare(`SELECT COUNT(*) AS c FROM recovery_requests WHERE status IN ('new', 'pending', 'reviewing')`).get() as {
+      c: number;
+    }
   ).c;
 
   res.json({
@@ -1470,27 +1487,193 @@ adminRouter.get('/tasks-overview', (_req, res) => {
 
 adminRouter.get('/recovery-requests', (req, res) => {
   const status = String(req.query.status ?? 'all');
-  const whereSql = ['pending', 'resolved', 'dismissed'].includes(status) ? 'WHERE status = ?' : '';
-  const params = ['pending', 'resolved', 'dismissed'].includes(status) ? [status] : [];
+  let whereSql = '';
+  let params: string[] = [];
+  if (status === 'new' || status === 'pending') {
+    whereSql = `WHERE r.status IN ('new', 'pending')`;
+  } else if (['reviewing', 'resolved', 'dismissed'].includes(status)) {
+    whereSql = 'WHERE r.status = ?';
+    params = [status];
+  }
   const items = db
     .prepare(
-      `SELECT id, role, requester_name, class_label, contact_note, status, admin_note, created_at, resolved_at
-       FROM recovery_requests
+      `SELECT r.id, r.role, r.requester_name, r.class_label, r.contact_note, r.reason,
+              CASE WHEN r.status = 'pending' THEN 'new' ELSE r.status END AS status,
+              r.matched_user_id, r.identity_verified, r.resolution_action, r.admin_note,
+              r.created_at, r.resolved_at,
+              u.full_name AS matched_user_name,
+              c.name_ar AS matched_class_name
+       FROM recovery_requests r
+       LEFT JOIN users u ON u.id = r.matched_user_id
+       LEFT JOIN classes c ON c.id = u.class_id
        ${whereSql}
-       ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, created_at DESC
+       ORDER BY CASE r.status WHEN 'new' THEN 0 WHEN 'pending' THEN 0 WHEN 'reviewing' THEN 1 ELSE 2 END, r.created_at DESC
        LIMIT 200`
     )
     .all(...params);
   const pendingCount = (
-    db.prepare(`SELECT COUNT(*) AS c FROM recovery_requests WHERE status = 'pending'`).get() as { c: number }
+    db.prepare(`SELECT COUNT(*) AS c FROM recovery_requests WHERE status IN ('new', 'pending', 'reviewing')`).get() as {
+      c: number;
+    }
   ).c;
   res.json({ items, pendingCount });
 });
 
+adminRouter.get('/recovery-requests/candidates', (req, res) => {
+  const role = String(req.query.role ?? 'student') === 'teacher' ? 'teacher' : 'student';
+  const search = String(req.query.search ?? '').trim();
+  const rows = db
+    .prepare(
+      `SELECT u.id, u.full_name, u.identifier, u.status, c.name_ar AS class_name,
+              ac.id AS code_id, ac.code_masked, ac.status AS code_status
+       FROM users u
+       LEFT JOIN classes c ON c.id = u.class_id
+       LEFT JOIN access_codes ac ON ac.assigned_user_id = u.id AND ac.status IN ('assigned', 'active', 'suspended')
+       WHERE u.role = ?
+         AND (? = '' OR u.full_name LIKE ? OR COALESCE(u.identifier, '') LIKE ? OR COALESCE(c.name_ar, '') LIKE ?)
+       ORDER BY u.full_name ASC
+       LIMIT 40`
+    )
+    .all(role, search, `%${search}%`, `%${search}%`, `%${search}%`);
+  res.json({ items: rows });
+});
+
+adminRouter.post('/recovery-requests/:id/resolve-code', (req: AuthedRequest, res) => {
+  const id = String(req.params.id);
+  const existing = db
+    .prepare(`SELECT id, role, requester_name FROM recovery_requests WHERE id = ?`)
+    .get(id) as { id: string; role: 'teacher' | 'student'; requester_name: string } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'طلب الاستعادة غير موجود.' });
+    return;
+  }
+
+  // Mandatory identity verification gate before exposing or rotating any secret 5-digit code
+  if (req.body?.identity_verified !== true) {
+    res.status(400).json({
+      error: 'يجب تأكيد التحقق من هوية صاحب الحساب أولاً قبل استعادة أو إصدار أي رمز سري.',
+    });
+    return;
+  }
+
+  const matchedUserId = String(req.body?.matched_user_id ?? '').trim();
+  const action = String(req.body?.action ?? '');
+  if (!matchedUserId || !['reveal_current', 'reissue_new'].includes(action)) {
+    res.status(400).json({ error: 'يرجى تحديد الحساب المطابق والإجراء المطلوب.' });
+    return;
+  }
+
+  const targetUser = db
+    .prepare(`SELECT id, role, full_name, status FROM users WHERE id = ? AND role = ?`)
+    .get(matchedUserId, existing.role) as
+    | { id: string; role: 'teacher' | 'student'; full_name: string; status: string }
+    | undefined;
+  if (!targetUser) {
+    res.status(404).json({ error: 'الحساب المحدد غير موجود أو لا يطابق نوع الطلب.' });
+    return;
+  }
+
+  const adminNote = String(req.body?.admin_note ?? '').trim().slice(0, 300) || null;
+  const t = nowIso();
+
+  if (action === 'reveal_current') {
+    const codeRow = db
+      .prepare(
+        `SELECT id, code_enc, code_masked, status FROM access_codes
+         WHERE assigned_user_id = ? AND code_type = ? AND status IN ('assigned', 'active', 'suspended')
+         LIMIT 1`
+      )
+      .get(targetUser.id, existing.role) as
+      | { id: string; code_enc: string; code_masked: string; status: string }
+      | undefined;
+    if (!codeRow) {
+      res.status(404).json({ error: 'لا يوجد رمز نشط مرتبط بهذا الحساب حالياً. اختر «إصدار رمز جديد».' });
+      return;
+    }
+    const plainCode = decryptCode(codeRow.code_enc);
+    db.prepare(
+      `UPDATE recovery_requests
+       SET status = 'resolved', matched_user_id = ?, identity_verified = 1, resolution_action = 'reveal_current',
+           admin_note = COALESCE(?, admin_note), resolved_at = ?, resolved_by = ?
+       WHERE id = ?`
+    ).run(targetUser.id, adminNote, t, req.user!.id, id);
+
+    logAudit({
+      actorUserId: req.user!.id,
+      actorName: req.user!.full_name,
+      actorRole: req.user!.principal_type,
+      action: 'استعادة الرمز الحالي بعد التحقق من هوية صاحب الحساب',
+      targetType: 'recovery_request',
+      targetId: id,
+      details: { user_id: targetUser.id, user_name: targetUser.full_name, code_masked: codeRow.code_masked },
+    });
+
+    res.json({ ok: true, action: 'reveal_current', code: plainCode, user_name: targetUser.full_name });
+    return;
+  }
+
+  // Reissue a brand-new unique strong 5-digit code, revoke old code & sessions
+  const existingRows = db.prepare(`SELECT code_enc FROM access_codes`).all() as Array<{ code_enc: string }>;
+  const existingSet = new Set(existingRows.map((r) => normalizeCode(decryptCode(r.code_enc))));
+  const [newCode] = generateUniqueCodes(existing.role, 1, existingSet);
+  if (!newCode) {
+    res.status(500).json({ error: 'تعذر توليد رمز جديد فريد. حاول مرة أخرى.' });
+    return;
+  }
+  const newHash = hashCodeForLookup(newCode);
+  const newEnc = encryptCode(newCode);
+  const newPrefix = newCode.slice(0, 2);
+  const newMasked = maskAccessCode(newCode);
+  const newCodeId = `${existing.role === 'teacher' ? 'tc' : 'sc'}-${newHash.slice(0, 16)}`;
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.prepare(
+      `UPDATE access_codes SET status = 'revoked', assigned_user_id = NULL, updated_at = ?
+       WHERE assigned_user_id = ? AND status IN ('assigned', 'active', 'suspended')`
+    ).run(t, targetUser.id);
+
+    db.prepare(
+      `UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`
+    ).run(t, targetUser.id);
+
+    db.prepare(
+      `INSERT INTO access_codes
+       (id, code_hash, code_enc, code_prefix, code_masked, code_type, status, assigned_user_id, batch_label, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'إعادة إصدار (طلب استعادة)', ?, ?, ?)`
+    ).run(newCodeId, newHash, newEnc, newPrefix, newMasked, existing.role, targetUser.id, `طلب #${id.slice(0, 8)}`, t, t);
+
+    db.prepare(
+      `UPDATE recovery_requests
+       SET status = 'resolved', matched_user_id = ?, identity_verified = 1, resolution_action = 'reissue_new',
+           admin_note = COALESCE(?, admin_note), resolved_at = ?, resolved_by = ?
+       WHERE id = ?`
+    ).run(targetUser.id, adminNote, t, req.user!.id, id);
+
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+
+  logAudit({
+    actorUserId: req.user!.id,
+    actorName: req.user!.full_name,
+    actorRole: req.user!.principal_type,
+    action: 'إصدار رمز جديد بعد التحقق من هوية صاحب الحساب وإبطال الرمز السابق',
+    targetType: 'recovery_request',
+    targetId: id,
+    details: { user_id: targetUser.id, user_name: targetUser.full_name, code_masked: newMasked },
+  });
+
+  res.json({ ok: true, action: 'reissue_new', code: newCode, user_name: targetUser.full_name });
+});
+
 adminRouter.patch('/recovery-requests/:id', (req: AuthedRequest, res) => {
   const id = String(req.params.id);
-  const status = String(req.body?.status ?? '');
-  if (!['pending', 'resolved', 'dismissed'].includes(status)) {
+  const rawStatus = String(req.body?.status ?? '');
+  const status = rawStatus === 'pending' ? 'new' : rawStatus;
+  if (!['new', 'reviewing', 'resolved', 'dismissed'].includes(status)) {
     res.status(400).json({ error: 'حالة الطلب غير صالحة.' });
     return;
   }
@@ -1503,8 +1686,8 @@ adminRouter.patch('/recovery-requests/:id', (req: AuthedRequest, res) => {
   }
   const adminNote =
     req.body?.admin_note !== undefined ? String(req.body.admin_note).trim().slice(0, 300) || null : null;
-  const resolvedAt = status === 'pending' ? null : nowIso();
-  const resolvedBy = status === 'pending' ? null : req.user!.id;
+  const resolvedAt = status === 'new' || status === 'reviewing' ? null : nowIso();
+  const resolvedBy = status === 'new' || status === 'reviewing' ? null : req.user!.id;
 
   db.prepare(
     `UPDATE recovery_requests
@@ -1515,10 +1698,12 @@ adminRouter.patch('/recovery-requests/:id', (req: AuthedRequest, res) => {
   logAudit({
     actorUserId: req.user!.id,
     actorName: req.user!.full_name,
-    actorRole: 'admin',
+    actorRole: req.user!.principal_type,
     action:
       status === 'resolved'
         ? 'معالجة طلب استعادة رمز'
+        : status === 'reviewing'
+        ? 'تحويل طلب استعادة رمز إلى قيد المراجعة'
         : status === 'dismissed'
         ? 'رفض طلب استعادة رمز'
         : 'إعادة فتح طلب استعادة رمز',

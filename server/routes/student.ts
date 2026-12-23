@@ -111,7 +111,7 @@ studentRouter.get('/exams', (req: AuthedRequest, res) => {
   const exams = db
     .prepare(
       `SELECT e.id, e.title, e.instructions, e.open_at, e.close_at, e.duration_minutes, e.total_points,
-              e.show_correct_answers, s.name_ar AS subject_name,
+              e.subject_id, e.show_correct_answers, s.name_ar AS subject_name,
               (SELECT COUNT(*) FROM exam_questions eq WHERE eq.exam_id = e.id) AS question_count,
               a.id AS attempt_id, a.status AS attempt_status, a.total_score, a.auto_score, a.manual_score,
               a.submitted_at, a.teacher_notes
@@ -314,7 +314,7 @@ studentRouter.get('/assignments', (req: AuthedRequest, res) => {
   const assignments = db
     .prepare(
       `SELECT a.id, a.title, a.description, a.due_at, a.total_points, a.attachment_file_id,
-              s.name_ar AS subject_name,
+              a.subject_id, s.name_ar AS subject_name,
               sub.id AS submission_id, sub.answer_text, sub.attachment_file_id AS submission_file_id,
               sub.total_score, sub.teacher_feedback, sub.status AS submission_status, sub.submitted_at, sub.graded_at
        FROM assignments a
@@ -385,7 +385,7 @@ studentRouter.get('/recitations', (req: AuthedRequest, res) => {
   const recitations = db
     .prepare(
       `SELECT r.id, r.title, r.recitation_type, r.target_text, r.reference_details, r.instructions,
-              r.due_at, r.max_attempts, r.allow_rerecord, r.total_points, s.name_ar AS subject_name,
+              r.due_at, r.max_attempts, r.allow_rerecord, r.total_points, r.subject_id, s.name_ar AS subject_name,
               rs.id AS submission_id, rs.file_id, rs.duration_seconds, rs.attempt_number,
               rs.status AS submission_status, rs.score, rs.rating_label, rs.teacher_notes,
               rs.submitted_at, rs.reviewed_at
@@ -440,13 +440,12 @@ studentRouter.post('/recitations/:id/submit', (req: AuthedRequest, res) => {
   const newStatus = asDraft ? 'draft' : 'submitted';
 
   if (existing) {
-    if (
-      !asDraft &&
-      existing.status === 'submitted' &&
-      existing.attempt_number >= rec.max_attempts &&
-      !rec.allow_rerecord
-    ) {
-      res.status(400).json({ error: 'لقد استنفدت عدد المحاولات المسموح بها لهذه المهمة.' });
+    // Strict one-time lock: once submitted or reviewed, student cannot re-record/resubmit
+    // unless the teacher explicitly marks the submission as 'needs_retry'.
+    if (existing.status === 'submitted' || existing.status === 'reviewed') {
+      res.status(409).json({
+        error: 'تم التسميع وإكمال هذه المهمة مسبقاً ولا يمكن إعادة التسميع بعد التسليم.',
+      });
       return;
     }
     const nextAttempt = existing.status === 'draft' ? existing.attempt_number : existing.attempt_number + 1;

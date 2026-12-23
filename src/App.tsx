@@ -11,17 +11,20 @@ import { LandingView } from './components/LandingView';
 import { LoginView } from './components/LoginView';
 import { MaintenanceView } from './components/MaintenanceView';
 import { StudentPortal } from './components/StudentPortal';
+import { SysAdminPortal } from './components/SysAdminPortal';
 import { TeacherClassPicker } from './components/TeacherClassPicker';
 import { TeacherPortal } from './components/TeacherPortal';
 import { ThemeProvider } from './components/ThemeContext';
 import type { AuthUser, ClassItem } from './types';
 
-type PortalRole = 'teacher' | 'student' | 'admin';
+type PortalRole = 'teacher' | 'student' | 'admin' | 'sysadmin';
 
 function readPortalFromHash(): PortalRole | null {
   if (typeof window === 'undefined') return null;
-  const h = window.location.hash.replace(/^#/, '');
-  if (h === 'teacher' || h === 'student' || h === 'admin') return h;
+  const h = window.location.hash.replace(/^#/, '').toLowerCase();
+  if (h === 'sysadmin') return 'sysadmin';
+  if (h === 'admin' || h === 'school-admin' || h === 'codes') return 'admin';
+  if (h === 'teacher' || h === 'student') return h;
   return null;
 }
 
@@ -36,18 +39,24 @@ function AppInner() {
   const [schoolName, setSchoolName] = useState('متوسطة الجزيرة');
   const [schoolSubtitle, setSchoolSubtitle] = useState('منصة التعليم والاختبارات الإلكترونية');
   const [adminConfigured, setAdminConfigured] = useState(true);
+  const [sysAdminConfigured, setSysAdminConfigured] = useState(true);
   const [maintenanceMode, setMaintenanceMode] = useState(false);
   const [maintenanceMessage, setMaintenanceMessage] = useState(
     'نعمل حالياً على بعض التحسينات والتحديثات لتقديم تجربة أفضل لكم. انتظرونا قريباً بإذن الله!'
   );
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loginRole, setLoginRole] = useState<PortalRole | null>(() => readPortalFromHash());
+  const [requestedAdminTab, setRequestedAdminTab] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return window.location.hash.replace(/^#/, '').toLowerCase() === 'codes' ? 'codes' : null;
+  });
   const [activeTeacherClass, setActiveTeacherClass] = useState<ClassItem | null>(null);
   const [showClassPicker, setShowClassPicker] = useState(false);
 
   const selectPortal = useCallback((role: PortalRole | null) => {
     setLoginRole(role);
     setPortalHash(role);
+    if (role !== 'admin') setRequestedAdminTab(null);
   }, []);
 
   const loadSession = useCallback(async (fromFreshLogin = false) => {
@@ -57,6 +66,8 @@ function AppInner() {
           schoolName: string;
           schoolSubtitle: string;
           adminConfigured: boolean;
+          schoolAdminConfigured?: boolean;
+          sysAdminConfigured?: boolean;
           maintenanceMode?: boolean;
           maintenanceMessage?: string;
         }>('/api/auth/status'),
@@ -64,7 +75,8 @@ function AppInner() {
       ]);
       setSchoolName(status.schoolName);
       setSchoolSubtitle(status.schoolSubtitle);
-      setAdminConfigured(status.adminConfigured);
+      setAdminConfigured(status.schoolAdminConfigured ?? status.adminConfigured);
+      setSysAdminConfigured(status.sysAdminConfigured ?? true);
       setMaintenanceMode(Boolean(status.maintenanceMode));
       if (status.maintenanceMessage) setMaintenanceMessage(status.maintenanceMessage);
 
@@ -111,6 +123,17 @@ function AppInner() {
     loadSession(false);
   }, [loadSession]);
 
+  useEffect(() => {
+    const onHashChange = () => {
+      if (user) return;
+      const h = window.location.hash.replace(/^#/, '').toLowerCase();
+      setLoginRole(readPortalFromHash());
+      setRequestedAdminTab(h === 'codes' ? 'codes' : null);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [user]);
+
   async function handleLogout() {
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' });
@@ -120,6 +143,7 @@ function AppInner() {
     setUser(null);
     setActiveTeacherClass(null);
     setShowClassPicker(false);
+    setRequestedAdminTab(null);
     selectPortal(null);
   }
 
@@ -132,6 +156,7 @@ function AppInner() {
     setUser(null);
     setActiveTeacherClass(null);
     setShowClassPicker(false);
+    setRequestedAdminTab(null);
     selectPortal(null);
   }
 
@@ -175,9 +200,9 @@ function AppInner() {
   }
 
   if (user) {
-    if (user.role === 'admin') {
+    if (user.principal_type === 'sysadmin') {
       return (
-        <AdminPortal
+        <SysAdminPortal
           user={user}
           schoolName={schoolName}
           maintenanceMode={maintenanceMode}
@@ -185,8 +210,19 @@ function AppInner() {
             setMaintenanceMode(enabled);
             if (msg) setMaintenanceMessage(msg);
           }}
-          onLogout={handleLogout}
           onSchoolNameChange={setSchoolName}
+          onLogout={handleLogout}
+        />
+      );
+    }
+    if (user.role === 'admin' || user.principal_type === 'school_admin') {
+      return (
+        <AdminPortal
+          user={user}
+          schoolName={schoolName}
+          maintenanceMode={maintenanceMode}
+          initialTab={requestedAdminTab ?? undefined}
+          onLogout={handleLogout}
         />
       );
     }
@@ -259,7 +295,7 @@ function AppInner() {
     }
   }
 
-  if (maintenanceMode && loginRole !== 'admin') {
+  if (maintenanceMode && loginRole !== 'admin' && loginRole !== 'sysadmin') {
     return (
       <MaintenanceView
         schoolName={schoolName}
@@ -279,6 +315,7 @@ function AppInner() {
         role={loginRole}
         schoolName={schoolName}
         adminConfigured={adminConfigured}
+        sysAdminConfigured={sysAdminConfigured}
         onBack={() => selectPortal(null)}
         onAuthenticated={async () => {
           await loadSession(true);
@@ -303,3 +340,4 @@ export default function App() {
     </ThemeProvider>
   );
 }
+

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Activity,
   BookOpen,
@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   FileSpreadsheet,
+  FolderPlus,
   GraduationCap,
   KeyRound,
   LayoutDashboard,
@@ -15,8 +16,8 @@ import {
   Printer,
   RefreshCw,
   Search,
-  Settings,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Upload,
   Users,
@@ -28,6 +29,7 @@ import type {
   AuthUser,
   ClassItem,
   PrintCardData,
+  SchoolAdminPermissions,
   StudentRecord,
   SubjectItem,
   TeacherRecord,
@@ -40,8 +42,9 @@ import {
   parseExcelFile,
   parsePastedCodes,
 } from '../utils/excel';
-import { PortalShell, type NavItem } from './PortalShell';
+import { PortalShell, type NavGroup, type NavItem } from './PortalShell';
 import { PrintCardsModal } from './PrintCardsModal';
+import { SectionsView } from './SectionsView';
 import {
   Banner,
   Button,
@@ -49,11 +52,13 @@ import {
   Field,
   Input,
   Modal,
+  MoreMenu,
+  PageHeader,
+  SegmentedTabs,
   Select,
   SkeletonRows,
   StatusText,
   Textarea,
-  formatBytes,
   formatDateAr,
 } from './Ui';
 
@@ -61,9 +66,8 @@ interface AdminPortalProps {
   user: AuthUser;
   schoolName: string;
   maintenanceMode: boolean;
-  onMaintenanceChange: (enabled: boolean, message?: string) => void;
+  initialTab?: string;
   onLogout: () => void;
-  onSchoolNameChange: (name: string) => void;
 }
 
 interface RecoveryRequestRecord {
@@ -71,35 +75,62 @@ interface RecoveryRequestRecord {
   role: 'teacher' | 'student';
   requester_name: string;
   class_label: string | null;
+  reason: string | null;
   contact_note: string | null;
-  status: 'pending' | 'resolved' | 'dismissed';
+  status: 'new' | 'reviewing' | 'resolved' | 'dismissed' | 'pending';
+  matched_user_id: string | null;
+  matched_user_name: string | null;
+  matched_class_name: string | null;
+  identity_verified: number;
+  resolution_action: string | null;
   admin_note: string | null;
   created_at: string;
   resolved_at: string | null;
 }
 
-const ADMIN_NAV: NavItem[] = [
+interface RecoveryCandidate {
+  id: string;
+  full_name: string;
+  identifier: string | null;
+  status: string;
+  class_name: string | null;
+  code_id: string | null;
+  code_masked: string | null;
+  code_status: string | null;
+}
+
+const ADMIN_NAV: Array<NavItem & { permission?: keyof SchoolAdminPermissions }> = [
   { id: 'overview', label: 'الرئيسية', icon: LayoutDashboard },
-  { id: 'codes', label: 'رموز الدخول', icon: KeyRound },
-  { id: 'recovery', label: 'طلبات الاستعادة', icon: LifeBuoy },
-  { id: 'teachers', label: 'ملف المعلمين', icon: Users },
-  { id: 'students', label: 'ملف الطلاب', icon: GraduationCap },
-  { id: 'structure', label: 'الفصول والمواد', icon: BookOpen },
-  { id: 'tasks', label: 'الاختبارات والمهام', icon: ClipboardList },
-  { id: 'sessions', label: 'الجلسات النشطة', icon: ShieldAlert },
-  { id: 'audit', label: 'سجل التدقيق', icon: Activity },
-  { id: 'settings', label: 'الإعدادات والنسخ', icon: Settings },
+  { id: 'codes', label: 'رموز الدخول', icon: KeyRound, permission: 'manage_codes' },
+  { id: 'recovery', label: 'طلبات استعادة الرموز', icon: LifeBuoy, permission: 'manage_recovery' },
+  { id: 'teachers', label: 'ملف المعلمين', icon: Users, permission: 'manage_teachers' },
+  { id: 'students', label: 'ملف الطلاب', icon: GraduationCap, permission: 'manage_students' },
+  { id: 'structure', label: 'الفصول والمواد', icon: BookOpen, permission: 'manage_structure' },
+  { id: 'sections', label: 'الأقسام المخصصة', icon: FolderPlus, permission: 'manage_sections' },
+  { id: 'tasks', label: 'الاختبارات والمهام', icon: ClipboardList, permission: 'view_tasks' },
+  { id: 'sessions', label: 'الجلسات النشطة', icon: ShieldAlert, permission: 'view_audit' },
+  { id: 'audit', label: 'سجل التدقيق', icon: Activity, permission: 'view_audit' },
 ];
 
 export function AdminPortal({
   user,
   schoolName,
   maintenanceMode,
-  onMaintenanceChange,
+  initialTab,
   onLogout,
-  onSchoolNameChange,
 }: AdminPortalProps) {
-  const [activeTab, setActiveTab] = useState('overview');
+  const hasPerm = (perm?: keyof SchoolAdminPermissions) => {
+    if (!perm) return true;
+    if (user.principal_type === 'sysadmin') return true;
+    if (!user.permissions) return true;
+    return Boolean(user.permissions[perm]);
+  };
+  const visibleNav = ADMIN_NAV.filter((item) => hasPerm(item.permission));
+  const resolvedInitialTab =
+    initialTab && visibleNav.some((item) => item.id === initialTab) ? initialTab : 'overview';
+
+  const studentImportRef = useRef<HTMLInputElement>(null);
+  const [activeTab, setActiveTab] = useState(resolvedInitialTab);
   const [banner, setBanner] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -153,18 +184,18 @@ export function AdminPortal({
   const [sessions, setSessions] = useState<Array<Record<string, unknown>>>([]);
   const [auditLogs, setAuditLogs] = useState<Array<Record<string, unknown>>>([]);
   const [recoveryRequests, setRecoveryRequests] = useState<RecoveryRequestRecord[]>([]);
-  const [recoveryFilter, setRecoveryFilter] = useState<'all' | 'pending' | 'resolved' | 'dismissed'>('all');
+  const [recoveryFilter, setRecoveryFilter] = useState<'all' | 'new' | 'reviewing' | 'resolved' | 'dismissed'>('all');
   const [pendingRecoveryCount, setPendingRecoveryCount] = useState(0);
-  const [settingsForm, setSettingsForm] = useState({
-    school_name: schoolName,
-    school_subtitle: 'منصة التعليم والاختبارات الإلكترونية',
-    recording_retention_days: 180,
-    maintenance_mode: maintenanceMode,
-    maintenance_message:
-      'نعمل حالياً على بعض التحسينات والتحديثات لتقديم تجربة أفضل لكم. انتظرونا قريباً بإذن الله!',
-    recordings_count: 0,
-    recordings_size_bytes: 0,
-  });
+  const [reviewingRecovery, setReviewingRecovery] = useState<RecoveryRequestRecord | null>(null);
+  const [candidateSearch, setCandidateSearch] = useState('');
+  const [candidates, setCandidates] = useState<RecoveryCandidate[]>([]);
+  const [candidatesLoading, setCandidatesLoading] = useState(false);
+  const [selectedCandidateId, setSelectedCandidateId] = useState('');
+  const [identityVerified, setIdentityVerified] = useState(false);
+  const [recoveryAdminNote, setRecoveryAdminNote] = useState('');
+  const [recoveryActionLoading, setRecoveryActionLoading] = useState(false);
+  const [recoveryModalError, setRecoveryModalError] = useState<string | null>(null);
+  const [revealedResult, setRevealedResult] = useState<{ code: string; userName: string; action: string } | null>(null);
 
   // Modals
   const [genModalOpen, setGenModalOpen] = useState(false);
@@ -252,6 +283,72 @@ export function AdminPortal({
     }
   }, [recoveryFilter]);
 
+  const searchRecoveryCandidates = useCallback(async (role: 'teacher' | 'student', search: string) => {
+    setCandidatesLoading(true);
+    try {
+      const data = await apiRequest<{ items: RecoveryCandidate[] }>(
+        `/api/admin/recovery-requests/candidates?role=${role}&search=${encodeURIComponent(search)}`
+      );
+      setCandidates(data.items);
+    } catch (err) {
+      setRecoveryModalError(err instanceof Error ? err.message : 'تعذر البحث عن الحسابات.');
+    } finally {
+      setCandidatesLoading(false);
+    }
+  }, []);
+
+  function openRecoveryReviewModal(reqItem: RecoveryRequestRecord) {
+    setReviewingRecovery(reqItem);
+    setCandidateSearch(reqItem.requester_name);
+    setSelectedCandidateId(reqItem.matched_user_id ?? '');
+    setIdentityVerified(false);
+    setRecoveryAdminNote(reqItem.admin_note ?? '');
+    setRecoveryModalError(null);
+    setRevealedResult(null);
+    searchRecoveryCandidates(reqItem.role, reqItem.requester_name);
+  }
+
+  async function handleResolveRecoveryCode(action: 'reveal_current' | 'reissue_new') {
+    if (!reviewingRecovery) return;
+    setRecoveryModalError(null);
+    if (!selectedCandidateId) {
+      setRecoveryModalError('يرجى اختيار الحساب المطابق لصاحب الطلب أولاً.');
+      return;
+    }
+    if (!identityVerified) {
+      setRecoveryModalError('يجب تأكيد التحقق من هوية صاحب الحساب أولاً قبل استعادة أو إصدار أي رمز سري.');
+      return;
+    }
+    setRecoveryActionLoading(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; action: string; code: string; user_name: string }>(
+        `/api/admin/recovery-requests/${reviewingRecovery.id}/resolve-code`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            matched_user_id: selectedCandidateId,
+            action,
+            identity_verified: true,
+            admin_note: recoveryAdminNote.trim() || undefined,
+          }),
+        }
+      );
+      setRevealedResult({ code: res.code, userName: res.user_name, action: res.action });
+      setBanner({
+        type: 'success',
+        message:
+          res.action === 'reissue_new'
+            ? `تم إصدار رمز جديد للمستخدم "${res.user_name}" وإبطال الرمز السابق.`
+            : `تم استعادة الرمز الحالي للمستخدم "${res.user_name}" بعد التحقق من الهوية.`,
+      });
+      loadRecoveryRequests();
+    } catch (err) {
+      setRecoveryModalError(err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء.');
+    } finally {
+      setRecoveryActionLoading(false);
+    }
+  }
+
   const loadCodes = useCallback(async () => {
     setLoading(true);
     try {
@@ -336,12 +433,6 @@ export function AdminPortal({
       setLoading(true);
       apiRequest<{ logs: Array<Record<string, unknown>> }>('/api/admin/audit-logs')
         .then((d) => setAuditLogs(d.logs))
-        .catch(showError)
-        .finally(() => setLoading(false));
-    } else if (activeTab === 'settings') {
-      setLoading(true);
-      apiRequest<typeof settingsForm>('/api/admin/settings')
-        .then(setSettingsForm)
         .catch(showError)
         .finally(() => setLoading(false));
     }
@@ -721,17 +812,33 @@ export function AdminPortal({
     });
   };
 
+  const buildGroup = (id: string, label: string, ids: string[], collapsible = false, defaultOpen = true): NavGroup | null => {
+    const items = ids
+      .map((itemId) => visibleNav.find((n) => n.id === itemId))
+      .filter((n): n is NavItem & { permission?: keyof SchoolAdminPermissions } => Boolean(n))
+      .map((n) => (n.id === 'recovery' ? { ...n, badge: pendingRecoveryCount } : n));
+    if (items.length === 0) return null;
+    return { id, label, items, collapsible, defaultOpen };
+  };
+
+  const navGroups: NavGroup[] = [
+    buildGroup('home', 'الرئيسية', ['overview']),
+    buildGroup('school', 'إدارة المدرسة', ['students', 'teachers', 'structure']),
+    buildGroup('codes_portal', 'بوابة الرموز', ['codes', 'recovery']),
+    buildGroup('content', 'المحتوى', ['sections']),
+    buildGroup('monitor', 'المتابعة', ['tasks', 'sessions', 'audit'], true, false),
+  ].filter((g): g is NavGroup => g !== null);
+
   return (
     <>
       <PortalShell
         schoolName={schoolName}
-        roleLabel="لوحة مدير المدرسة"
+        roleLabel="إدارة المدرسة"
         userName={user.full_name}
-        contextSubtitle="إدارة الرموز والفصول والحسابات"
-        navItems={ADMIN_NAV.map((item) =>
-          item.id === 'recovery' ? { ...item, badge: pendingRecoveryCount } : item
-        )}
+        contextSubtitle="المعلمون والطلاب والرموز وطلبات الاستعادة"
+        navGroups={navGroups}
         activeTab={activeTab}
+        searchPlaceholder="ابحث عن قسم إداري..."
         onSelectTab={(tab) => {
           setBanner(null);
           setActiveTab(tab);
@@ -742,15 +849,8 @@ export function AdminPortal({
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-[#F59E0B]/40 bg-[#FEF3C7] dark:bg-[#2E2208] text-[#92400E] dark:text-[#FCD34D] text-sm">
             <span className="inline-flex items-center gap-2 font-medium">
               <Wrench className="w-4 h-4 shrink-0" />
-              <span>وضع الصيانة مفعّل حالياً — الزوار والمعلمون والطلاب يرون صفحة الصيانة.</span>
+              <span>وضع الصيانة مفعّل حالياً من قبل مدير النظام — الزوار والمعلمون والطلاب يرون صفحة الصيانة.</span>
             </span>
-            <button
-              type="button"
-              onClick={() => setActiveTab('settings')}
-              className="text-xs font-bold underline cursor-pointer"
-            >
-              إدارة وضع الصيانة
-            </button>
           </div>
         )}
 
@@ -876,38 +976,53 @@ export function AdminPortal({
         {/* ================= ACCESS CODES ================= */}
         {activeTab === 'codes' && (
           <div className="space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div>
-                <h2 className="text-xl font-display font-bold">إدارة رموز الدخول (5 أرقام)</h2>
-                <p className="text-xs text-[#52606D] dark:text-[#93A1B1] mt-1 tabular-nums">
-                  رموز المعلمين: {codeCounts.teacherTotal} ({codeCounts.teacherUnassigned} غير مخصص) · رموز الطلاب: {codeCounts.studentTotal} ({codeCounts.studentUnassigned} غير مخصص)
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button onClick={() => setGenModalOpen(true)}>
-                  <Plus className="w-4 h-4" />
-                  <span>توليد رموز</span>
-                </Button>
-                <Button
-                  variant="secondary"
-                  onClick={() => {
-                    setImportErrors([]);
-                    setImportModalOpen(true);
-                  }}
-                >
-                  <Upload className="w-4 h-4" />
-                  <span>استيراد رموز</span>
-                </Button>
-                <Button variant="secondary" onClick={handleExportCodesExcel}>
-                  <FileSpreadsheet className="w-4 h-4" />
-                  <span>تصدير Excel</span>
-                </Button>
-                <Button variant="secondary" onClick={handlePrintFilteredCodes}>
-                  <Printer className="w-4 h-4" />
-                  <span>طباعة الكل</span>
-                </Button>
-              </div>
-            </div>
+            {(hasPerm('manage_codes') && hasPerm('manage_recovery')) && (
+              <SegmentedTabs
+                value="codes"
+                onChange={(id) => {
+                  setBanner(null);
+                  setActiveTab(id);
+                }}
+                tabs={[
+                  { id: 'codes', label: 'رموز الدخول' },
+                  { id: 'recovery', label: 'طلبات استعادة الرموز', badge: pendingRecoveryCount },
+                ]}
+              />
+            )}
+            <PageHeader
+              title="إدارة رموز الدخول"
+              subtitle={`رموز المعلمين: ${codeCounts.teacherTotal} (${codeCounts.teacherUnassigned} غير مخصص) · رموز الطلاب: ${codeCounts.studentTotal} (${codeCounts.studentUnassigned} غير مخصص)`}
+              actions={
+                <>
+                  <MoreMenu
+                    items={[
+                      {
+                        label: 'استيراد رموز (Excel أو لصق)',
+                        icon: Upload,
+                        onClick: () => {
+                          setImportErrors([]);
+                          setImportModalOpen(true);
+                        },
+                      },
+                      {
+                        label: 'تصدير Excel',
+                        icon: FileSpreadsheet,
+                        onClick: handleExportCodesExcel,
+                      },
+                      {
+                        label: 'طباعة البطاقات المعروضة',
+                        icon: Printer,
+                        onClick: handlePrintFilteredCodes,
+                      },
+                    ]}
+                  />
+                  <Button onClick={() => setGenModalOpen(true)}>
+                    <Plus className="w-4 h-4" />
+                    <span>توليد رموز</span>
+                  </Button>
+                </>
+              }
+            />
 
             {/* Filters */}
             <div className="grid sm:grid-cols-12 gap-3">
@@ -1309,43 +1424,53 @@ export function AdminPortal({
         {/* ================= STUDENTS ================= */}
         {activeTab === 'students' && (
           <div className="space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div>
-                <h2 className="text-xl font-display font-bold">ملف الطلاب</h2>
-                <p className="text-xs text-[#52606D] dark:text-[#93A1B1] mt-1">
-                  دعم 500+ طالب مع استيراد Excel، وربط الرموز دفعة واحدة، ونقل الطالب بين الفصول مع حفظ سجله.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  onClick={() => {
-                    setEditingStudent(null);
-                    setStudentForm({
-                      full_name: '',
-                      identifier: '',
-                      class_id: classes[0]?.id ?? 'class-1',
-                      phone: '',
-                      auto_assign_code: true,
-                      code_id: '',
-                      transfer_note: '',
-                    });
-                    setStudentModalOpen(true);
-                  }}
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>إضافة طالب</span>
-                </Button>
-                <label className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 py-2 text-sm font-medium rounded-lg border border-[#DCE2E8] dark:border-[#23303F] bg-white dark:bg-[#121A23] hover:bg-[#EFF2F5] dark:hover:bg-[#18222E] cursor-pointer whitespace-nowrap">
-                  <Upload className="w-4 h-4" />
-                  <span>استيراد Excel</span>
-                  <input type="file" accept=".xlsx,.xls,.csv" onChange={handleImportStudentsExcel} className="hidden" />
-                </label>
-                <Button variant="secondary" onClick={handleBatchAssignStudentCodes}>
-                  <RefreshCw className="w-4 h-4" />
-                  <span>ربط الرموز دفعة</span>
-                </Button>
-              </div>
-            </div>
+            <input
+              ref={studentImportRef}
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              onChange={handleImportStudentsExcel}
+              className="hidden"
+            />
+            <PageHeader
+              title="ملف الطلاب"
+              subtitle="ابحث باسم الطالب أو الفصل، وانقل الطلاب بين الفصول مع حفظ جميع درجاتهم وأسمائهم."
+              actions={
+                <>
+                  <MoreMenu
+                    items={[
+                      {
+                        label: 'استيراد طلاب من Excel',
+                        icon: Upload,
+                        onClick: () => studentImportRef.current?.click(),
+                      },
+                      {
+                        label: 'ربط الرموز الاحتياطية دفعة',
+                        icon: RefreshCw,
+                        onClick: handleBatchAssignStudentCodes,
+                      },
+                    ]}
+                  />
+                  <Button
+                    onClick={() => {
+                      setEditingStudent(null);
+                      setStudentForm({
+                        full_name: '',
+                        identifier: '',
+                        class_id: classes[0]?.id ?? 'class-1',
+                        phone: '',
+                        auto_assign_code: true,
+                        code_id: '',
+                        transfer_note: '',
+                      });
+                      setStudentModalOpen(true);
+                    }}
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>إضافة طالب</span>
+                  </Button>
+                </>
+              }
+            />
 
             <div className="grid sm:grid-cols-12 gap-3">
               <div className="sm:col-span-8 relative">
@@ -1718,105 +1843,141 @@ export function AdminPortal({
         {/* ================= RECOVERY REQUESTS ================= */}
         {activeTab === 'recovery' && (
           <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-lg font-display font-bold">طلبات استعادة الرموز</h2>
-                <p className="text-xs text-[#616E7C] dark:text-[#8899A8] mt-0.5">
-                  تظهر هنا جميع طلبات المعلمين والطلاب الذين فقدوا رمز الدخول.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Select
-                  value={recoveryFilter}
-                  onChange={(e) => setRecoveryFilter(e.target.value as 'all' | 'pending' | 'resolved' | 'dismissed')}
-                  className="w-auto min-w-[150px]"
-                >
-                  <option value="all">جميع الطلبات</option>
-                  <option value="pending">قيد الانتظار ({pendingRecoveryCount})</option>
-                  <option value="resolved">تمت المعالجة</option>
-                  <option value="dismissed">مرفوضة</option>
-                </Select>
-                <Button variant="secondary" onClick={loadRecoveryRequests}>
-                  <RefreshCw className="w-4 h-4" />
-                  <span>تحديث</span>
-                </Button>
-              </div>
-            </div>
+            {(hasPerm('manage_codes') && hasPerm('manage_recovery')) && (
+              <SegmentedTabs
+                value="recovery"
+                onChange={(id) => {
+                  setBanner(null);
+                  setActiveTab(id);
+                }}
+                tabs={[
+                  { id: 'codes', label: 'رموز الدخول' },
+                  { id: 'recovery', label: 'طلبات استعادة الرموز', badge: pendingRecoveryCount },
+                ]}
+              />
+            )}
+            <PageHeader
+              title="طلبات استعادة الرموز"
+              subtitle="لا يُعرض أي رمز إلا بعد مطابقة الحساب وتأكيد التحقق من هوية صاحبه."
+              actions={
+                <>
+                  <Select
+                    value={recoveryFilter}
+                    onChange={(e) =>
+                      setRecoveryFilter(e.target.value as 'all' | 'new' | 'reviewing' | 'resolved' | 'dismissed')
+                    }
+                    className="w-auto min-w-[160px]"
+                  >
+                    <option value="all">جميع الطلبات</option>
+                    <option value="new">جديد</option>
+                    <option value="reviewing">قيد المراجعة</option>
+                    <option value="resolved">تمت المعالجة</option>
+                    <option value="dismissed">مرفوض</option>
+                  </Select>
+                  <Button variant="secondary" onClick={loadRecoveryRequests}>
+                    <RefreshCw className="w-4 h-4" />
+                    <span>تحديث</span>
+                  </Button>
+                </>
+              }
+            />
 
             {loading ? (
               <SkeletonRows rows={4} />
             ) : recoveryRequests.length === 0 ? (
               <EmptyState
-                title="لا توجد طلبات استعادة حالياً"
-                description="عندما يرسل معلم أو طالب طلب استعادة رمز من صفحة الدخول، سيظهر هنا فوراً."
+                title="لا توجد طلبات استعادة مطابقة"
+                description="عندما يضغط معلم أو طالب على «نسيت الرمز؟» ويرسل طلباً، سيظهر هنا فوراً."
               />
             ) : (
               <div className="rounded-xl bg-white dark:bg-[#121A23] border border-[#DCE2E8] dark:border-[#23303F] overflow-hidden divide-y divide-[#E6EBF0] dark:divide-[#23303F]">
-                {recoveryRequests.map((reqItem) => (
-                  <div key={reqItem.id} className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-[#111820] dark:text-[#EDF1F5]">{reqItem.requester_name}</span>
-                        <span className="text-xs px-2 py-0.5 rounded-md bg-[#E9EDF1] dark:bg-[#18222E] text-[#485665] dark:text-[#A3B1BF]">
-                          {reqItem.role === 'teacher' ? 'معلم' : 'طالب'}
-                        </span>
-                        {reqItem.class_label && (
-                          <span className="text-xs text-[#616E7C] dark:text-[#8899A8]">{reqItem.class_label}</span>
+                {recoveryRequests.map((reqItem) => {
+                  const normalizedStatus = reqItem.status === 'pending' ? 'new' : reqItem.status;
+                  const statusTone =
+                    normalizedStatus === 'new'
+                      ? 'pending'
+                      : normalizedStatus === 'reviewing'
+                      ? 'in_progress'
+                      : normalizedStatus === 'resolved'
+                      ? 'active'
+                      : 'suspended';
+                  const statusLabel =
+                    normalizedStatus === 'new'
+                      ? 'جديد'
+                      : normalizedStatus === 'reviewing'
+                      ? 'قيد المراجعة'
+                      : normalizedStatus === 'resolved'
+                      ? 'تمت المعالجة'
+                      : 'مرفوض';
+                  return (
+                    <div key={reqItem.id} className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-[#111820] dark:text-[#EDF1F5]">{reqItem.requester_name}</span>
+                          <span className="text-xs px-2 py-0.5 rounded-md bg-[#E9EDF1] dark:bg-[#18222E] text-[#485665] dark:text-[#A3B1BF]">
+                            {reqItem.role === 'teacher' ? 'معلم' : 'طالب'}
+                          </span>
+                          {reqItem.class_label && (
+                            <span className="text-xs text-[#616E7C] dark:text-[#8899A8]">{reqItem.class_label}</span>
+                          )}
+                          <StatusText status={statusTone} label={statusLabel} />
+                        </div>
+                        {reqItem.reason && (
+                          <p className="text-sm text-[#334155] dark:text-[#CBD5E1] break-words">
+                            <span className="text-[#616E7C] dark:text-[#8899A8]">السبب: </span>
+                            {reqItem.reason}
+                          </p>
                         )}
-                        <StatusText
-                          status={
-                            reqItem.status === 'pending'
-                              ? 'pending'
-                              : reqItem.status === 'resolved'
-                              ? 'active'
-                              : 'suspended'
-                          }
-                          label={
-                            reqItem.status === 'pending'
-                              ? 'قيد الانتظار'
-                              : reqItem.status === 'resolved'
-                              ? 'تمت المعالجة'
-                              : 'مرفوض'
-                          }
-                        />
+                        {reqItem.contact_note && (
+                          <p className="text-xs text-[#52606D] dark:text-[#93A1B1] break-words">
+                            <span className="text-[#616E7C] dark:text-[#8899A8]">ملاحظة / تواصل: </span>
+                            {reqItem.contact_note}
+                          </p>
+                        )}
+                        {reqItem.matched_user_name && (
+                          <p className="text-xs font-medium text-[#0B6B53] dark:text-[#34D399]">
+                            الحساب المرتبط: {reqItem.matched_user_name}
+                            {reqItem.resolution_action === 'reissue_new'
+                              ? ' (تم إصدار رمز جديد)'
+                              : reqItem.resolution_action === 'reveal_current'
+                              ? ' (تم استعادة الرمز الحالي)'
+                              : ''}
+                          </p>
+                        )}
+                        {reqItem.admin_note && (
+                          <p className="text-xs text-[#616E7C] dark:text-[#8899A8]">
+                            ملاحظة الإدارة: {reqItem.admin_note}
+                          </p>
+                        )}
+                        <p className="text-xs text-[#616E7C] dark:text-[#8899A8] tabular-nums">
+                          تاريخ الإرسال: {formatDateAr(reqItem.created_at)}
+                        </p>
                       </div>
-                      {reqItem.contact_note && (
-                        <p className="text-sm text-[#52606D] dark:text-[#93A1B1] break-words">{reqItem.contact_note}</p>
-                      )}
-                      <p className="text-xs text-[#616E7C] dark:text-[#8899A8]">
-                        تاريخ الطلب: {formatDateAr(reqItem.created_at)}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <Button
-                        variant="secondary"
-                        onClick={() => {
-                          setCodeTypeFilter(reqItem.role);
-                          setActiveTab('codes');
-                        }}
-                      >
-                        <KeyRound className="w-4 h-4" />
-                        <span>إدارة الرموز</span>
-                      </Button>
-                      {reqItem.status === 'pending' ? (
-                        <>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <Button onClick={() => openRecoveryReviewModal(reqItem)}>
+                          <ShieldCheck className="w-4 h-4" />
+                          <span>مراجعة الطلب</span>
+                        </Button>
+                        {normalizedStatus === 'new' && (
                           <Button
+                            variant="secondary"
                             onClick={async () => {
                               try {
                                 await apiRequest(`/api/admin/recovery-requests/${reqItem.id}`, {
                                   method: 'PATCH',
-                                  body: JSON.stringify({ status: 'resolved' }),
+                                  body: JSON.stringify({ status: 'reviewing' }),
                                 });
-                                setBanner({ type: 'success', message: 'تم تعليم الطلب كمعالَج.' });
+                                setBanner({ type: 'info', message: 'تم تحويل الطلب إلى قيد المراجعة.' });
                                 loadRecoveryRequests();
                               } catch (err) {
                                 showError(err);
                               }
                             }}
                           >
-                            <CheckCircle2 className="w-4 h-4" />
-                            <span>تمت المعالجة</span>
+                            <span>قيد المراجعة</span>
                           </Button>
+                        )}
+                        {normalizedStatus === 'new' || normalizedStatus === 'reviewing' ? (
                           <Button
                             variant="danger"
                             onClick={async () => {
@@ -1834,196 +1995,211 @@ export function AdminPortal({
                           >
                             <span>رفض</span>
                           </Button>
-                        </>
-                      ) : (
-                        <Button
-                          variant="secondary"
-                          onClick={async () => {
-                            try {
-                              await apiRequest(`/api/admin/recovery-requests/${reqItem.id}`, {
-                                method: 'PATCH',
-                                body: JSON.stringify({ status: 'pending' }),
-                              });
-                              loadRecoveryRequests();
-                            } catch (err) {
-                              showError(err);
-                            }
-                          }}
-                        >
-                          <span>إعادة فتح</span>
-                        </Button>
-                      )}
+                        ) : (
+                          <Button
+                            variant="secondary"
+                            onClick={async () => {
+                              try {
+                                await apiRequest(`/api/admin/recovery-requests/${reqItem.id}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ status: 'new' }),
+                                });
+                                loadRecoveryRequests();
+                              } catch (err) {
+                                showError(err);
+                              }
+                            }}
+                          >
+                            <span>إعادة فتح</span>
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
         )}
 
-        {/* ================= SETTINGS & BACKUP ================= */}
-        {activeTab === 'settings' && (
-          <div className="max-w-2xl space-y-6">
-            <div className="p-6 rounded-xl bg-white dark:bg-[#121A23] border border-[#DCE2E8] dark:border-[#23303F] space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-lg font-display font-bold inline-flex items-center gap-2">
-                    <Wrench className="w-5 h-5 text-[#0B6B53] dark:text-[#22A07E]" />
-                    <span>وضع الصيانة وإيقاف الموقع مؤقتاً</span>
-                  </h2>
-                  <p className="text-xs text-[#616E7C] dark:text-[#8899A8] mt-1">
-                    عند التفعيل، يظهر للمعلمين والطلاب والزوار إشعار الصيانة مع بقاء لوحة الإدارة متاحة لك.
-                  </p>
-                </div>
-                <StatusText
-                  status={settingsForm.maintenance_mode ? 'suspended' : 'active'}
-                  label={settingsForm.maintenance_mode ? 'الصيانة مفعّلة' : 'الموقع يعمل'}
-                />
-              </div>
-              <Field label="رسالة الصيانة التي تظهر للزوار">
-                <Textarea
-                  value={settingsForm.maintenance_message}
-                  onChange={(e) => setSettingsForm({ ...settingsForm, maintenance_message: e.target.value })}
-                  rows={3}
-                  maxLength={400}
-                />
-              </Field>
-              <div className="flex flex-wrap gap-3">
-                <Button
-                  type="button"
-                  variant={settingsForm.maintenance_mode ? 'primary' : 'danger'}
-                  onClick={async () => {
-                    const nextVal = !settingsForm.maintenance_mode;
-                    try {
-                      await apiRequest('/api/admin/settings', {
-                        method: 'PATCH',
-                        body: JSON.stringify({
-                          maintenance_mode: nextVal,
-                          maintenance_message: settingsForm.maintenance_message,
-                        }),
-                      });
-                      setSettingsForm((prev) => ({ ...prev, maintenance_mode: nextVal }));
-                      onMaintenanceChange(nextVal, settingsForm.maintenance_message);
-                      setBanner({
-                        type: 'success',
-                        message: nextVal ? 'تم تفعيل وضع الصيانة للموقع.' : 'تم إيقاف وضع الصيانة وإعادة تشغيل الموقع.',
-                      });
-                    } catch (err) {
-                      showError(err);
-                    }
-                  }}
-                >
-                  {settingsForm.maintenance_mode ? 'إعادة تشغيل الموقع الآن' : 'إيقاف الموقع مؤقتاً (صيانة)'}
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  onClick={async () => {
-                    try {
-                      await apiRequest('/api/admin/settings', {
-                        method: 'PATCH',
-                        body: JSON.stringify({
-                          maintenance_mode: settingsForm.maintenance_mode,
-                          maintenance_message: settingsForm.maintenance_message,
-                        }),
-                      });
-                      onMaintenanceChange(settingsForm.maintenance_mode, settingsForm.maintenance_message);
-                      setBanner({ type: 'success', message: 'تم حفظ رسالة الصيانة.' });
-                    } catch (err) {
-                      showError(err);
-                    }
-                  }}
-                >
-                  حفظ نص الرسالة
-                </Button>
-              </div>
-            </div>
-
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                try {
-                  await apiRequest('/api/admin/settings', {
-                    method: 'PATCH',
-                    body: JSON.stringify(settingsForm),
-                  });
-                  onSchoolNameChange(settingsForm.school_name);
-                  onMaintenanceChange(settingsForm.maintenance_mode, settingsForm.maintenance_message);
-                  setBanner({ type: 'success', message: 'تم حفظ إعدادات المدرسة وسياسة الاحتفاظ بالتسجيلات.' });
-                } catch (err) {
-                  showError(err);
-                }
-              }}
-              className="p-6 rounded-xl bg-white dark:bg-[#121A23] border border-[#DCE2E8] dark:border-[#23303F] space-y-4"
-            >
-              <h2 className="text-lg font-display font-bold">إعدادات المدرسة وسياسة الاحتفاظ بالتسجيلات الصوتية</h2>
-              <Field label="اسم المدرسة">
-                <Input
-                  value={settingsForm.school_name}
-                  onChange={(e) => setSettingsForm({ ...settingsForm, school_name: e.target.value })}
-                />
-              </Field>
-              <Field label="العبارة التعريفية">
-                <Input
-                  value={settingsForm.school_subtitle}
-                  onChange={(e) => setSettingsForm({ ...settingsForm, school_subtitle: e.target.value })}
-                />
-              </Field>
-              <Field
-                label="مدة الاحتفاظ بتسجيلات التسميع (بالأيام)"
-                hint={`التسجيلات المحفوظة حالياً: ${settingsForm.recordings_count} ملف · الحجم: ${formatBytes(settingsForm.recordings_size_bytes)}`}
-              >
-                <Input
-                  type="number"
-                  min={7}
-                  max={3650}
-                  value={settingsForm.recording_retention_days}
-                  onChange={(e) =>
-                    setSettingsForm({ ...settingsForm, recording_retention_days: Number(e.target.value) || 180 })
-                  }
-                />
-              </Field>
-              <div className="flex flex-wrap gap-3 pt-2">
-                <Button type="submit">حفظ الإعدادات</Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  onClick={async () => {
-                    try {
-                      const res = await apiRequest<{ removed: number; retentionDays: number }>(
-                        '/api/admin/recordings/cleanup',
-                        { method: 'POST' }
-                      );
-                      setBanner({
-                        type: 'success',
-                        message: `تم حذف ${res.removed} تسجيل منتهي الصلاحية (أقدم من ${res.retentionDays} يوماً).`,
-                      });
-                    } catch (err) {
-                      showError(err);
-                    }
-                  }}
-                >
-                  حذف التسجيلات المنتهية
-                </Button>
-              </div>
-            </form>
-
-            <div className="p-6 rounded-xl bg-white dark:bg-[#121A23] border border-[#DCE2E8] dark:border-[#23303F] space-y-3">
-              <h2 className="text-lg font-display font-bold">النسخ الاحتياطي وتصدير البيانات</h2>
-              <p className="text-sm text-[#52606D] dark:text-[#93A1B1]">
-                احفظ نسخة احتياطية كاملة بصيغة JSON تشمل الحسابات والفصول والاختبارات والواجبات والتسميعات وسجل التدقيق.
-              </p>
-              <a
-                href="/api/admin/backup/export"
-                className="inline-flex items-center gap-2 min-h-[42px] px-4 py-2 text-sm font-medium rounded-lg border border-[#DCE2E8] dark:border-[#23303F] bg-white dark:bg-[#121A23] hover:bg-[#EFF2F5] dark:hover:bg-[#18222E]"
-              >
-                <Download className="w-4 h-4" />
-                <span>تحميل نسخة احتياطية JSON</span>
-              </a>
-            </div>
-          </div>
+        {/* ================= CUSTOM SECTIONS ================= */}
+        {activeTab === 'sections' && (
+          <SectionsView classes={classes} onBanner={setBanner} />
         )}
       </PortalShell>
+
+      {/* Recovery Verification Modal */}
+      <Modal
+        open={Boolean(reviewingRecovery)}
+        title={`مراجعة طلب استعادة: ${reviewingRecovery?.requester_name ?? ''}`}
+        onClose={() => {
+          setReviewingRecovery(null);
+          setRevealedResult(null);
+        }}
+        maxWidth="max-w-xl"
+      >
+        {reviewingRecovery && (
+          <div className="space-y-4">
+            <div className="p-3.5 rounded-xl bg-[#F6F7F9] dark:bg-[#0E151D] border border-[#DCE2E8] dark:border-[#23303F] text-xs space-y-1">
+              <p>
+                <strong>النوع:</strong> {reviewingRecovery.role === 'teacher' ? 'معلم' : 'طالب'}
+                {reviewingRecovery.class_label ? ` · ${reviewingRecovery.class_label}` : ''}
+              </p>
+              {reviewingRecovery.reason && (
+                <p>
+                  <strong>السبب:</strong> {reviewingRecovery.reason}
+                </p>
+              )}
+              {reviewingRecovery.contact_note && (
+                <p>
+                  <strong>وسيلة التواصل / التحقق:</strong> {reviewingRecovery.contact_note}
+                </p>
+              )}
+            </div>
+
+            {recoveryModalError && (
+              <Banner type="error" message={recoveryModalError} onClose={() => setRecoveryModalError(null)} />
+            )}
+
+            {revealedResult ? (
+              <div className="p-5 rounded-xl bg-[#E6F4EF] dark:bg-[#102922] border border-[#B6E0D1] dark:border-[#1B4D3E] space-y-3 text-center">
+                <CheckCircle2 className="w-7 h-7 text-[#0B6B53] dark:text-[#34D399] mx-auto" />
+                <p className="text-sm font-bold text-[#085441] dark:text-[#6EE7B7]">
+                  {revealedResult.action === 'reissue_new'
+                    ? `تم إصدار رمز جديد للمستخدم «${revealedResult.userName}» وإبطال الرمز السابق`
+                    : `الرمز الحالي للمستخدم «${revealedResult.userName}»`}
+                </p>
+                <div className="inline-flex items-center gap-3 px-5 py-2.5 rounded-xl bg-white dark:bg-[#0E151D] border border-[#B6E0D1] dark:border-[#1B4D3E]">
+                  <span className="font-mono-code text-2xl font-bold tracking-[0.25em]" dir="ltr">
+                    {revealedResult.code}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    onClick={() => handleCopyCode('revealed', revealedResult.code)}
+                  >
+                    <Copy className="w-4 h-4" />
+                    <span>{copiedCodeId === 'revealed' ? 'تم النسخ' : 'نسخ'}</span>
+                  </Button>
+                </div>
+                <p className="text-xs text-[#52606D] dark:text-[#93A1B1]">
+                  بلّغ صاحب الحساب بالرمز بطريقة آمنة (مباشرة أو عبر رقم ولي الأمر الموثق). تم تسجيل العملية في سجل التدقيق.
+                </p>
+                <div className="pt-1">
+                  <Button
+                    type="button"
+                    onClick={() => {
+                      setReviewingRecovery(null);
+                      setRevealedResult(null);
+                    }}
+                  >
+                    إغلاق
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="space-y-2">
+                  <label className="text-sm font-medium block">1. البحث عن الحساب المطابق وتحديده</label>
+                  <div className="flex gap-2">
+                    <Input
+                      value={candidateSearch}
+                      onChange={(e) => setCandidateSearch(e.target.value)}
+                      placeholder="ابحث بالاسم أو الرقم أو الفصل..."
+                    />
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={() => searchRecoveryCandidates(reviewingRecovery.role, candidateSearch)}
+                    >
+                      <Search className="w-4 h-4" />
+                      <span>بحث</span>
+                    </Button>
+                  </div>
+                  <div className="max-h-44 overflow-y-auto rounded-lg border border-[#DCE2E8] dark:border-[#23303F] divide-y divide-[#EEF1F5] dark:divide-[#1E2A38]">
+                    {candidatesLoading ? (
+                      <p className="p-3 text-xs text-[#616E7C]">جارٍ البحث...</p>
+                    ) : candidates.length === 0 ? (
+                      <p className="p-3 text-xs text-[#616E7C]">لا توجد حسابات مطابقة. جرّب البحث بكلمة أخرى أو عرض القائمة الكاملة.</p>
+                    ) : (
+                      candidates.map((cand) => {
+                        const checked = selectedCandidateId === cand.id;
+                        return (
+                          <label
+                            key={cand.id}
+                            className={`flex items-center justify-between gap-3 p-3 text-sm cursor-pointer ${
+                              checked ? 'bg-[#E6F4EF] dark:bg-[#102922]' : 'hover:bg-[#F9FAFB] dark:hover:bg-[#16202B]'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <input
+                                type="radio"
+                                name="recovery-candidate"
+                                checked={checked}
+                                onChange={() => setSelectedCandidateId(cand.id)}
+                                className="accent-[#0B6B53]"
+                              />
+                              <div className="min-w-0">
+                                <p className="font-medium truncate">{cand.full_name}</p>
+                                <p className="text-xs text-[#616E7C] dark:text-[#8899A8]">
+                                  {cand.class_name ?? (reviewingRecovery.role === 'teacher' ? 'معلم' : 'بدون فصل')}
+                                  {cand.identifier ? ` · ${cand.identifier}` : ''}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="text-xs font-mono-code text-[#616E7C] shrink-0" dir="ltr">
+                              {cand.code_masked ?? 'بدون رمز'}
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                <Field label="2. ملاحظة إدارية (اختياري)">
+                  <Input
+                    value={recoveryAdminNote}
+                    onChange={(e) => setRecoveryAdminNote(e.target.value)}
+                    placeholder="مثال: تم التحقق هاتفياً من ولي الأمر"
+                    maxLength={300}
+                  />
+                </Field>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#FEF3C7]/60 dark:bg-[#2E2208]/60 border border-[#F59E0B]/40 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={identityVerified}
+                    onChange={(e) => setIdentityVerified(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-[#0B6B53]"
+                  />
+                  <span className="text-xs leading-relaxed text-[#92400E] dark:text-[#FCD34D] font-medium">
+                    أؤكد أنني تحققت من هوية صاحب الحساب فعلياً قبل استعادة الرمز الحالي أو إصدار رمز دخول جديد.
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    disabled={recoveryActionLoading || !identityVerified || !selectedCandidateId}
+                    onClick={() => handleResolveRecoveryCode('reveal_current')}
+                  >
+                    استعادة الرمز الحالي
+                  </Button>
+                  <Button
+                    type="button"
+                    disabled={recoveryActionLoading || !identityVerified || !selectedCandidateId}
+                    onClick={() => handleResolveRecoveryCode('reissue_new')}
+                  >
+                    {recoveryActionLoading ? 'جارٍ التنفيذ...' : 'إصدار رمز جديد (5 أرقام)'}
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </Modal>
 
       {/* Generate Codes Modal */}
       <Modal open={genModalOpen} title="توليد رموز دخول إضافية (5 أرقام)" onClose={() => setGenModalOpen(false)}>

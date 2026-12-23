@@ -13,15 +13,18 @@ import {
   createSession,
   delayLoginFailure,
   getClientIp,
-  isAdminConfigured,
+  isSchoolAdminConfigured,
+  isSysAdminConfigured,
   recordLoginFailure,
   requireAuth,
   requireCsrfHeader,
-  verifyAdminPassword,
+  verifySchoolAdminLogin,
+  verifySysAdminLogin,
 } from './server/auth';
 import {
   ALL_CLASSES_STUDENT_USER_ID,
   ALL_CLASSES_TEACHER_USER_ID,
+  ALL_SCHOOL_ADMIN_PERMISSIONS,
   isPlaceholderAccountName,
   normalizeFullName,
   validateCodeFormat,
@@ -37,7 +40,10 @@ import {
 } from './server/db';
 import { adminRouter } from './server/routes/admin';
 import { mediaRouter } from './server/routes/media';
+import { sectionsRouter } from './server/routes/sections';
 import { studentRouter } from './server/routes/student';
+import { sysadminRouter } from './server/routes/sysadmin';
+import { maybeRunStartupBackup } from './server/backups';
 import { teacherRouter } from './server/routes/teacher';
 
 const app = express();
@@ -78,7 +84,9 @@ app.get('/api/auth/status', (_req, res) => {
   res.json({
     schoolName: getConfig('school_name') ?? 'متوسطة الجزيرة',
     schoolSubtitle: getConfig('school_subtitle') ?? 'منصة التعليم والاختبارات الإلكترونية',
-    adminConfigured: isAdminConfigured(),
+    adminConfigured: isSchoolAdminConfigured(),
+    schoolAdminConfigured: isSchoolAdminConfigured(),
+    sysAdminConfigured: isSysAdminConfigured(),
     maintenanceMode: isMaintenanceMode(),
     maintenanceMessage: getConfig('maintenance_message') ?? DEFAULT_MAINTENANCE_MESSAGE,
   });
@@ -125,11 +133,15 @@ app.get('/api/auth/me', (req: AuthedRequest, res) => {
     user: {
       id: u.id,
       role: u.role,
+      principal_type: u.principal_type,
+      principal_id: u.principal_id,
+      username: u.username,
       full_name: u.full_name,
       identifier: u.identifier,
       class_id: u.class_id,
       active_class_id: u.active_class_id,
       remember_me: u.remember_me,
+      permissions: u.permissions,
       needs_name_setup: (u.role === 'teacher' || u.role === 'student') && isPlaceholderAccountName(u.full_name),
       is_all_classes: isAllClasses,
       classes,
@@ -139,20 +151,30 @@ app.get('/api/auth/me', (req: AuthedRequest, res) => {
   });
 });
 
-// First-run atomic Admin password claim (locked once configured or ADMIN_PASSCODE env var is set)
-app.post('/api/auth/admin/setup', (req, res) => {
-  if (!checkRateLimit(req, 'admin_setup', 10, 60_000)) {
+// ======================== SYSTEM ADMIN AUTH (SEPARATE FROM SCHOOL ADMIN) ========================
+
+app.post('/api/auth/sysadmin/setup', (req, res) => {
+  if (!checkRateLimit(req, 'sysadmin_setup', 10, 60_000)) {
     res.status(429).json({ error: 'محاولات كثيرة. يرجى الانتظار دقيقة واحدة.' });
     return;
   }
-  if (isAdminConfigured()) {
-    res.status(409).json({ error: 'تم إعداد كلمة مرور الإدارة مسبقاً.' });
+  if (isSysAdminConfigured()) {
+    res.status(409).json({ error: 'تم إعداد حساب مدير النظام مسبقاً.' });
     return;
   }
+  const username = String(req.body?.username ?? 'sysadmin')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '');
+  const fullName = String(req.body?.full_name ?? 'مدير النظام').trim().slice(0, 80) || 'مدير النظام';
   const password = String(req.body?.password ?? '');
   const confirmPassword = String(req.body?.confirmPassword ?? password);
+  if (!/^[a-z0-9._-]{3,40}$/.test(username)) {
+    res.status(400).json({ error: 'اسم المستخدم يجب أن يكون من 3 إلى 40 حرفاً إنجليزياً أو رقماً.' });
+    return;
+  }
   if (password.length < 8) {
-    res.status(400).json({ error: 'يجب أن تتكون كلمة مرور المدير من 8 أحرف أو أرقام على الأقل.' });
+    res.status(400).json({ error: 'يجب أن تتكون كلمة مرور مدير النظام من 8 أحرف أو أرقام على الأقل.' });
     return;
   }
   if (password !== confirmPassword) {
@@ -160,22 +182,127 @@ app.post('/api/auth/admin/setup', (req, res) => {
     return;
   }
 
-  setConfig('admin_password_hash', hashPassword(password));
-  const rememberMe = req.body?.rememberMe !== false;
-  createSession(res, req, 'admin-root', 'admin', rememberMe);
+  const id = `sys-${crypto.randomUUID().slice(0, 12)}`;
+  const t = nowIso();
+  db.prepare(
+    `INSERT INTO system_admins (id, username, full_name, password_hash, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'active', ?, ?)`
+  ).run(id, username, fullName, hashPassword(password), t, t);
+
+  const rememberMe = Boolean(req.body?.rememberMe);
+  createSession(res, req, 'admin-root', 'admin', rememberMe, 'sysadmin', id);
 
   logAudit({
     actorUserId: 'admin-root',
-    actorName: 'مدير متوسطة الجزيرة',
-    actorRole: 'admin',
-    action: 'إعداد كلمة مرور المدير لأول مرة',
-    targetType: 'auth',
+    actorName: fullName,
+    actorRole: 'sysadmin',
+    action: 'إعداد حساب مدير النظام لأول مرة',
+    targetType: 'sysadmin',
+    targetId: id,
+    details: { username },
   });
 
-  res.status(201).json({ ok: true, role: 'admin' });
+  res.status(201).json({ ok: true, principal_type: 'sysadmin' });
 });
 
-app.post('/api/auth/admin/login', async (req, res) => {
+app.post('/api/auth/sysadmin/login', async (req, res) => {
+  const lock = checkLoginLockout(req, 'sysadmin_login');
+  if (lock.locked) {
+    res.setHeader('Retry-After', String(lock.retryAfterSec));
+    res.status(429).json({
+      error: `تم إيقاف محاولات دخول مدير النظام مؤقتاً. يرجى الانتظار ${lock.remainingMinutes} دقيقة.`,
+    });
+    return;
+  }
+  if (!isSysAdminConfigured()) {
+    res.status(400).json({ error: 'لم يتم إعداد حساب مدير النظام بعد.', needsSetup: true });
+    return;
+  }
+  const username = String(req.body?.username ?? '').trim();
+  const password = String(req.body?.password ?? '');
+  const account = password ? verifySysAdminLogin(username, password) : null;
+  if (!account) {
+    const fail = recordLoginFailure(req, 'sysadmin_login');
+    await delayLoginFailure();
+    if (fail.locked) {
+      res.status(429).json({
+        error: `تم إيقاف محاولات الدخول مؤقتاً لمدة ${fail.remainingMinutes} دقيقة لحماية النظام.`,
+      });
+      return;
+    }
+    res.status(401).json({
+      error: `بيانات دخول مدير النظام غير صحيحة. (متبقٍ ${fail.remainingAttempts} محاولات قبل الإيقاف المؤقت)`,
+    });
+    return;
+  }
+  clearLoginFailures(req, 'sysadmin_login');
+  const rememberMe = Boolean(req.body?.rememberMe);
+  createSession(res, req, 'admin-root', 'admin', rememberMe, 'sysadmin', account.id);
+  logAudit({
+    actorUserId: 'admin-root',
+    actorName: account.full_name,
+    actorRole: 'sysadmin',
+    action: 'تسجيل دخول مدير النظام',
+    targetType: 'auth',
+  });
+  res.json({ ok: true, principal_type: 'sysadmin' });
+});
+
+// ======================== SCHOOL ADMIN AUTH (STRICTLY SEPARATE FROM SYSADMIN) ========================
+
+const handleSchoolAdminSetup: express.RequestHandler = (req, res) => {
+  if (!checkRateLimit(req, 'admin_setup', 10, 60_000)) {
+    res.status(429).json({ error: 'محاولات كثيرة. يرجى الانتظار دقيقة واحدة.' });
+    return;
+  }
+  if (isSchoolAdminConfigured()) {
+    res.status(409).json({ error: 'تم إعداد حساب إدارة المدرسة مسبقاً. اطلب من مدير النظام إضافة حساب جديد.' });
+    return;
+  }
+  const username = String(req.body?.username ?? 'school')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '');
+  const fullName = String(req.body?.full_name ?? 'إدارة متوسطة الجزيرة').trim().slice(0, 80) || 'إدارة متوسطة الجزيرة';
+  const password = String(req.body?.password ?? '');
+  const confirmPassword = String(req.body?.confirmPassword ?? password);
+  if (!/^[a-z0-9._-]{3,40}$/.test(username)) {
+    res.status(400).json({ error: 'اسم المستخدم يجب أن يكون من 3 إلى 40 حرفاً إنجليزياً أو رقماً.' });
+    return;
+  }
+  if (password.length < 8) {
+    res.status(400).json({ error: 'يجب أن تتكون كلمة مرور إدارة المدرسة من 8 أحرف أو أرقام على الأقل.' });
+    return;
+  }
+  if (password !== confirmPassword) {
+    res.status(400).json({ error: 'كلمتا المرور غير متطابقتين.' });
+    return;
+  }
+
+  const id = `sa-${crypto.randomUUID().slice(0, 12)}`;
+  const t = nowIso();
+  db.prepare(
+    `INSERT INTO school_admins (id, username, full_name, password_hash, permissions_json, status, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'active', 'first_run', ?, ?)`
+  ).run(id, username, fullName, hashPassword(password), JSON.stringify(ALL_SCHOOL_ADMIN_PERMISSIONS), t, t);
+
+  const rememberMe = Boolean(req.body?.rememberMe);
+  createSession(res, req, 'admin-root', 'admin', rememberMe, 'school_admin', id);
+
+  logAudit({
+    actorUserId: 'admin-root',
+    actorName: fullName,
+    actorRole: 'school_admin',
+    action: 'إعداد حساب إدارة المدرسة لأول مرة',
+    targetType: 'school_admin',
+    targetId: id,
+    details: { username },
+  });
+
+  res.status(201).json({ ok: true, role: 'admin', principal_type: 'school_admin' });
+};
+
+const handleSchoolAdminLogin: express.RequestHandler = async (req, res) => {
   const lock = checkLoginLockout(req, 'admin_login');
   if (lock.locked) {
     res.setHeader('Retry-After', String(lock.retryAfterSec));
@@ -184,19 +311,21 @@ app.post('/api/auth/admin/login', async (req, res) => {
     });
     return;
   }
-  if (!isAdminConfigured()) {
-    res.status(400).json({ error: 'لم يتم إعداد كلمة مرور المدير بعد.', needsSetup: true });
+  if (!isSchoolAdminConfigured()) {
+    res.status(400).json({ error: 'لم يتم إعداد حساب إدارة المدرسة بعد.', needsSetup: true });
     return;
   }
+  const username = String(req.body?.username ?? '').trim();
   const password = String(req.body?.password ?? '');
-  if (!password || !verifyAdminPassword(password)) {
+  const account = password ? verifySchoolAdminLogin(username, password) : null;
+  if (!account) {
     const fail = recordLoginFailure(req, 'admin_login');
     await delayLoginFailure();
     if (fail.locked) {
       logAudit({
         actorName: 'حماية الدخول',
         actorRole: 'system',
-        action: 'حظر مؤقت بعد محاولات دخول فاشلة متكررة للإدارة',
+        action: 'حظر مؤقت بعد محاولات دخول فاشلة متكررة لإدارة المدرسة',
         targetType: 'auth',
       });
       res.status(429).json({
@@ -205,22 +334,28 @@ app.post('/api/auth/admin/login', async (req, res) => {
       return;
     }
     res.status(401).json({
-      error: `كلمة مرور المدير غير صحيحة. (متبقٍ ${fail.remainingAttempts} محاولات قبل الإيقاف المؤقت)`,
+      error: `بيانات دخول إدارة المدرسة غير صحيحة. (متبقٍ ${fail.remainingAttempts} محاولات قبل الإيقاف المؤقت)`,
     });
     return;
   }
   clearLoginFailures(req, 'admin_login');
   const rememberMe = Boolean(req.body?.rememberMe);
-  createSession(res, req, 'admin-root', 'admin', rememberMe);
+  createSession(res, req, 'admin-root', 'admin', rememberMe, 'school_admin', account.id);
   logAudit({
     actorUserId: 'admin-root',
-    actorName: 'مدير متوسطة الجزيرة',
-    actorRole: 'admin',
-    action: 'تسجيل دخول مدير المدرسة',
+    actorName: account.full_name,
+    actorRole: 'school_admin',
+    action: 'تسجيل دخول إدارة المدرسة',
     targetType: 'auth',
+    details: { username: account.username },
   });
-  res.json({ ok: true, role: 'admin' });
-});
+  res.json({ ok: true, role: 'admin', principal_type: 'school_admin' });
+};
+
+app.post('/api/auth/school-admin/setup', handleSchoolAdminSetup);
+app.post('/api/auth/school-admin/login', handleSchoolAdminLogin);
+app.post('/api/auth/admin/setup', handleSchoolAdminSetup);
+app.post('/api/auth/admin/login', handleSchoolAdminLogin);
 
 function handleCodeLogin(expectedRole: 'teacher' | 'student') {
   const bucket = `${expectedRole}_login`;
@@ -354,14 +489,15 @@ app.post('/api/auth/recovery-request', (req, res) => {
   }
   const classLabel = String(req.body?.class_label ?? '').trim().slice(0, 60) || null;
   const contactNote = String(req.body?.contact_note ?? '').trim().slice(0, 300) || null;
+  const reason = String(req.body?.reason ?? '').trim().slice(0, 300) || null;
   const id = crypto.randomUUID();
   const ip = getClientIp(req);
   const t = nowIso();
 
   db.prepare(
-    `INSERT INTO recovery_requests (id, role, requester_name, class_label, contact_note, ip_addr, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`
-  ).run(id, role, requesterName, classLabel, contactNote, ip, t);
+    `INSERT INTO recovery_requests (id, role, requester_name, class_label, contact_note, reason, ip_addr, status, identity_verified, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'new', 0, ?)`
+  ).run(id, role, requesterName, classLabel, contactNote, reason, ip, t);
 
   logAudit({
     actorName: requesterName,
@@ -374,7 +510,7 @@ app.post('/api/auth/recovery-request', (req, res) => {
 
   res.status(201).json({
     ok: true,
-    message: 'تم إرسال طلب استعادة الرمز إلى إدارة المدرسة بنجاح. سيتم التواصل معك أو تسليمك الرمز الجديد.',
+    message: 'تم إرسال طلب استعادة الرمز إلى إدارة المدرسة بنجاح. سيتم التحقق من هويتك والتواصل معك بالرمز الجديد.',
   });
 });
 
@@ -448,7 +584,9 @@ const blockDuringMaintenance: express.RequestHandler = (_req, res, next) => {
   next();
 };
 
+app.use('/api/sysadmin', sysadminRouter);
 app.use('/api/admin', adminRouter);
+app.use('/api/sections', sectionsRouter);
 app.use('/api/teacher', blockDuringMaintenance, teacherRouter);
 app.use('/api/student', blockDuringMaintenance, studentRouter);
 app.use('/api/media', mediaRouter);
@@ -502,6 +640,7 @@ async function startServer() {
     });
   }
 
+  maybeRunStartupBackup();
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Al-Jazirah platform listening on http://localhost:${PORT}`);
   });

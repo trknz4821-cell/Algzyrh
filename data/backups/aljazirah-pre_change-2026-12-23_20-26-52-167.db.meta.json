@@ -1,0 +1,17 @@
+{
+  "filename": "aljazirah-pre_change-2026-12-23_20-26-52-167.db",
+  "reason": "pre_change",
+  "note": "نسخة أمان قبل تعيين رمزي تركي محمد العزي وفهد غازي البقمي",
+  "created_at": "2026-12-23T20:26:52.167Z",
+  "size_bytes": 782336,
+  "counts": {
+    "students": 211,
+    "named_students": 0,
+    "teachers": 101,
+    "codes": 602,
+    "sections": 3,
+    "exams": 0,
+    "assignments": 0,
+    "recitations": 0
+  }
+}

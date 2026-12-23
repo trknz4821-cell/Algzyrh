@@ -1,13 +1,23 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { ALL_CLASSES_STUDENT_USER_ID } from './core';
+import {
+  ALL_CLASSES_STUDENT_USER_ID,
+  ALL_SCHOOL_ADMIN_PERMISSIONS,
+  type SchoolAdminPermissions,
+  normalizeSchoolAdminPermissions,
+} from './core';
 import { db, getConfig, hashSessionToken, nowIso, verifyPassword } from './db';
 
 export const SESSION_COOKIE_NAME = 'ajz_session';
 
+export type PrincipalType = 'sysadmin' | 'school_admin' | 'teacher' | 'student';
+
 export interface AuthUser {
   id: string;
   role: 'admin' | 'teacher' | 'student';
+  principal_type: PrincipalType;
+  principal_id: string;
+  username: string | null;
   full_name: string;
   identifier: string | null;
   class_id: string | null;
@@ -15,6 +25,7 @@ export interface AuthUser {
   status: string;
   session_id: string;
   remember_me: boolean;
+  permissions: SchoolAdminPermissions | null;
   assigned_class_ids: string[];
   assigned_subject_ids: string[];
 }
@@ -36,23 +47,138 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return out;
 }
 
-export function isAdminConfigured(): boolean {
+export function isSysAdminConfigured(): boolean {
+  if (process.env.SYSADMIN_PASSCODE && process.env.SYSADMIN_PASSCODE.trim().length > 0) return true;
+  const cnt = (db.prepare(`SELECT COUNT(*) AS c FROM system_admins`).get() as { c: number }).c;
+  return cnt > 0;
+}
+
+export function isSchoolAdminConfigured(): boolean {
   if (process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0) return true;
+  const cnt = (db.prepare(`SELECT COUNT(*) AS c FROM school_admins`).get() as { c: number }).c;
+  if (cnt > 0) return true;
   const savedHash = getConfig('admin_password_hash');
   return Boolean(savedHash && savedHash.startsWith('scrypt:'));
 }
 
-export function verifyAdminPassword(candidate: string): boolean {
+export function isAdminConfigured(): boolean {
+  return isSchoolAdminConfigured();
+}
+
+export function verifySysAdminLogin(
+  usernameInput: string,
+  candidate: string
+): { id: string; username: string; full_name: string } | null {
+  const cleanUser = String(usernameInput ?? '').trim().toLowerCase();
+  const envPass = process.env.SYSADMIN_PASSCODE?.trim();
+  if (envPass) {
+    const a = Buffer.from(candidate, 'utf8');
+    const b = Buffer.from(envPass, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return { id: 'sysadmin-env', username: 'sysadmin', full_name: 'مدير النظام' };
+    }
+    return null;
+  }
+  const row = cleanUser
+    ? (db
+        .prepare(`SELECT id, username, full_name, password_hash, status FROM system_admins WHERE lower(username) = ?`)
+        .get(cleanUser) as
+        | { id: string; username: string; full_name: string; password_hash: string; status: string }
+        | undefined)
+    : (db
+        .prepare(`SELECT id, username, full_name, password_hash, status FROM system_admins ORDER BY created_at ASC LIMIT 1`)
+        .get() as
+        | { id: string; username: string; full_name: string; password_hash: string; status: string }
+        | undefined);
+  if (!row || row.status !== 'active') return null;
+  if (!verifyPassword(candidate, row.password_hash)) return null;
+  return { id: row.id, username: row.username, full_name: row.full_name };
+}
+
+export function verifySchoolAdminLogin(
+  usernameInput: string,
+  candidate: string
+): { id: string; username: string; full_name: string; permissions: SchoolAdminPermissions } | null {
+  const cleanUser = String(usernameInput ?? '').trim().toLowerCase();
   const envPass = process.env.ADMIN_PASSCODE?.trim();
   if (envPass) {
     const a = Buffer.from(candidate, 'utf8');
     const b = Buffer.from(envPass, 'utf8');
-    if (a.length !== b.length) return false;
-    return crypto.timingSafeEqual(a, b);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return {
+        id: 'school-admin-env',
+        username: 'school',
+        full_name: 'إدارة متوسطة الجزيرة',
+        permissions: ALL_SCHOOL_ADMIN_PERMISSIONS,
+      };
+    }
+    return null;
   }
-  const savedHash = getConfig('admin_password_hash');
-  if (!savedHash) return false;
-  return verifyPassword(candidate, savedHash);
+  const row = cleanUser
+    ? (db
+        .prepare(
+          `SELECT id, username, full_name, password_hash, permissions_json, status FROM school_admins WHERE lower(username) = ?`
+        )
+        .get(cleanUser) as
+        | {
+            id: string;
+            username: string;
+            full_name: string;
+            password_hash: string;
+            permissions_json: string;
+            status: string;
+          }
+        | undefined)
+    : (db
+        .prepare(
+          `SELECT id, username, full_name, password_hash, permissions_json, status FROM school_admins WHERE status = 'active' ORDER BY created_at ASC LIMIT 1`
+        )
+        .get() as
+        | {
+            id: string;
+            username: string;
+            full_name: string;
+            password_hash: string;
+            permissions_json: string;
+            status: string;
+          }
+        | undefined);
+
+  if (row) {
+    if (row.status !== 'active') return null;
+    if (!verifyPassword(candidate, row.password_hash)) return null;
+    let parsed: unknown = {};
+    try {
+      parsed = JSON.parse(row.permissions_json);
+    } catch {
+      parsed = {};
+    }
+    return {
+      id: row.id,
+      username: row.username,
+      full_name: row.full_name,
+      permissions: normalizeSchoolAdminPermissions(parsed),
+    };
+  }
+
+  // Fallback for legacy single admin_password_hash ONLY when no school_admins row exists
+  const anySchoolAdmin = (db.prepare(`SELECT COUNT(*) AS c FROM school_admins`).get() as { c: number }).c;
+  if (anySchoolAdmin === 0) {
+    const savedHash = getConfig('admin_password_hash');
+    if (savedHash && verifyPassword(candidate, savedHash)) {
+      return {
+        id: 'school-admin-legacy',
+        username: 'school',
+        full_name: 'إدارة متوسطة الجزيرة',
+        permissions: ALL_SCHOOL_ADMIN_PERMISSIONS,
+      };
+    }
+  }
+  return null;
+}
+
+export function verifyAdminPassword(candidate: string): boolean {
+  return Boolean(verifySchoolAdminLogin('', candidate));
 }
 
 export function createSession(
@@ -60,7 +186,9 @@ export function createSession(
   req: Request,
   userId: string,
   role: 'admin' | 'teacher' | 'student',
-  rememberMe: boolean
+  rememberMe: boolean,
+  principalType?: PrincipalType,
+  principalId?: string
 ): { sessionId: string; expiresAt: string } {
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const tokenHash = hashSessionToken(rawToken);
@@ -73,11 +201,13 @@ export function createSession(
     .trim()
     .slice(0, 60);
   const t = nowIso();
+  const pType: PrincipalType = principalType ?? (role === 'admin' ? 'school_admin' : role);
+  const pId = principalId ?? userId;
 
   db.prepare(
-    `INSERT INTO sessions (id, token_hash, user_id, role, remember_me, device_label, ip_addr, expires_at, created_at, last_seen_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(sessionId, tokenHash, userId, role, rememberMe ? 1 : 0, deviceLabel, ipAddr, expiresAt, t, t);
+    `INSERT INTO sessions (id, token_hash, user_id, role, principal_type, principal_id, remember_me, device_label, ip_addr, expires_at, created_at, last_seen_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(sessionId, tokenHash, userId, role, pType, pId, rememberMe ? 1 : 0, deviceLabel, ipAddr, expiresAt, t, t);
 
   const maxAgeSec = rememberMe ? 30 * 24 * 60 * 60 : undefined;
   const parts = [
@@ -110,6 +240,7 @@ export function getAuthUserFromRequest(req: Request): AuthUser | null {
   const row = db
     .prepare(
       `SELECT s.id AS session_id, s.remember_me, s.expires_at, s.revoked_at,
+              s.principal_type, s.principal_id,
               u.id, u.role, u.full_name, u.identifier, u.class_id, u.active_class_id, u.status
        FROM sessions s
        JOIN users u ON u.id = s.user_id
@@ -121,6 +252,8 @@ export function getAuthUserFromRequest(req: Request): AuthUser | null {
         remember_me: number;
         expires_at: string;
         revoked_at: string | null;
+        principal_type: string | null;
+        principal_id: string | null;
         id: string;
         role: 'admin' | 'teacher' | 'student';
         full_name: string;
@@ -136,8 +269,104 @@ export function getAuthUserFromRequest(req: Request): AuthUser | null {
   if (row.status !== 'active') return null;
   if (new Date(row.expires_at).getTime() < Date.now()) return null;
 
-  // Update last_seen_at softly
   db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(nowIso(), row.session_id);
+
+  // Resolve System Admin or School Admin principal strictly from their own table
+  if (row.principal_type === 'sysadmin') {
+    if (row.principal_id === 'sysadmin-env') {
+      return {
+        id: row.id,
+        role: 'admin',
+        principal_type: 'sysadmin',
+        principal_id: 'sysadmin-env',
+        username: 'sysadmin',
+        full_name: 'مدير النظام',
+        identifier: 'SYSADMIN',
+        class_id: null,
+        active_class_id: null,
+        status: 'active',
+        session_id: row.session_id,
+        remember_me: Boolean(row.remember_me),
+        permissions: ALL_SCHOOL_ADMIN_PERMISSIONS,
+        assigned_class_ids: [],
+        assigned_subject_ids: [],
+      };
+    }
+    const sys = db
+      .prepare(`SELECT id, username, full_name, status FROM system_admins WHERE id = ?`)
+      .get(row.principal_id ?? '') as
+      | { id: string; username: string; full_name: string; status: string }
+      | undefined;
+    if (!sys || sys.status !== 'active') return null;
+    return {
+      id: row.id,
+      role: 'admin',
+      principal_type: 'sysadmin',
+      principal_id: sys.id,
+      username: sys.username,
+      full_name: sys.full_name,
+      identifier: 'SYSADMIN',
+      class_id: null,
+      active_class_id: null,
+      status: sys.status,
+      session_id: row.session_id,
+      remember_me: Boolean(row.remember_me),
+      permissions: ALL_SCHOOL_ADMIN_PERMISSIONS,
+      assigned_class_ids: [],
+      assigned_subject_ids: [],
+    };
+  }
+
+  if (row.role === 'admin' || row.principal_type === 'school_admin') {
+    if (row.principal_id === 'school-admin-env' || row.principal_id === 'school-admin-legacy' || !row.principal_id) {
+      return {
+        id: row.id,
+        role: 'admin',
+        principal_type: 'school_admin',
+        principal_id: row.principal_id ?? 'school-admin-legacy',
+        username: 'school',
+        full_name: 'إدارة متوسطة الجزيرة',
+        identifier: 'SCHOOL_ADMIN',
+        class_id: null,
+        active_class_id: null,
+        status: 'active',
+        session_id: row.session_id,
+        remember_me: Boolean(row.remember_me),
+        permissions: ALL_SCHOOL_ADMIN_PERMISSIONS,
+        assigned_class_ids: [],
+        assigned_subject_ids: [],
+      };
+    }
+    const sa = db
+      .prepare(`SELECT id, username, full_name, permissions_json, status FROM school_admins WHERE id = ?`)
+      .get(row.principal_id) as
+      | { id: string; username: string; full_name: string; permissions_json: string; status: string }
+      | undefined;
+    if (!sa || sa.status !== 'active') return null;
+    let parsed: unknown = {};
+    try {
+      parsed = JSON.parse(sa.permissions_json);
+    } catch {
+      parsed = {};
+    }
+    return {
+      id: row.id,
+      role: 'admin',
+      principal_type: 'school_admin',
+      principal_id: sa.id,
+      username: sa.username,
+      full_name: sa.full_name,
+      identifier: 'SCHOOL_ADMIN',
+      class_id: null,
+      active_class_id: null,
+      status: sa.status,
+      session_id: row.session_id,
+      remember_me: Boolean(row.remember_me),
+      permissions: normalizeSchoolAdminPermissions(parsed),
+      assigned_class_ids: [],
+      assigned_subject_ids: [],
+    };
+  }
 
   let assignedClassIds: string[] = [];
   let assignedSubjectIds: string[] = [];
@@ -165,6 +394,9 @@ export function getAuthUserFromRequest(req: Request): AuthUser | null {
   return {
     id: row.id,
     role: row.role,
+    principal_type: row.role,
+    principal_id: row.id,
+    username: null,
     full_name: row.full_name,
     identifier: row.identifier,
     class_id: row.class_id,
@@ -172,6 +404,7 @@ export function getAuthUserFromRequest(req: Request): AuthUser | null {
     status: row.status,
     session_id: row.session_id,
     remember_me: Boolean(row.remember_me),
+    permissions: null,
     assigned_class_ids: assignedClassIds,
     assigned_subject_ids: assignedSubjectIds,
   };
@@ -219,6 +452,32 @@ export function requireRole(...roles: Array<'admin' | 'teacher' | 'student'>) {
       return;
     }
     next();
+  };
+}
+
+export function requireSysAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({ error: 'يلزم تسجيل دخول مدير النظام أولاً.' });
+    return;
+  }
+  if (req.user.principal_type !== 'sysadmin') {
+    res.status(403).json({ error: 'هذا القسم مخصص لمدير النظام فقط ولا يمكن لإدارة المدرسة الوصول إليه.' });
+    return;
+  }
+  next();
+}
+
+export function requirePermission(perm: keyof SchoolAdminPermissions) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'يلزم تسجيل الدخول أولاً.' });
+      return;
+    }
+    if (req.user.principal_type === 'sysadmin') return next();
+    if (req.user.principal_type === 'school_admin' && req.user.permissions?.[perm]) {
+      return next();
+    }
+    res.status(403).json({ error: 'لا تملك صلاحية تنفيذ هذا الإجراء. راجع مدير النظام.' });
   };
 }
 

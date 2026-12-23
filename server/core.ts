@@ -396,4 +396,77 @@ export const ALL_CLASSES_TEACHER_USER_ID = 't-all-classes';
 export const ALL_CLASSES_STUDENT_USER_ID = 's-all-classes';
 export const ALL_CLASSES_BATCH_LABEL = 'رمز عام (جميع الصفوف 1–6)';
 
+export interface SchoolAdminPermissions {
+  manage_codes: boolean;
+  manage_recovery: boolean;
+  manage_teachers: boolean;
+  manage_students: boolean;
+  manage_structure: boolean;
+  manage_sections: boolean;
+  view_tasks: boolean;
+  view_audit: boolean;
+}
 
+export const ALL_SCHOOL_ADMIN_PERMISSIONS: SchoolAdminPermissions = {
+  manage_codes: true,
+  manage_recovery: true,
+  manage_teachers: true,
+  manage_students: true,
+  manage_structure: true,
+  manage_sections: true,
+  view_tasks: true,
+  view_audit: true,
+};
+
+export const DEFAULT_SCHOOL_ADMIN_PERMISSIONS: SchoolAdminPermissions = {
+  manage_codes: true,
+  manage_recovery: true,
+  manage_teachers: true,
+  manage_students: true,
+  manage_structure: true,
+  manage_sections: true,
+  view_tasks: true,
+  view_audit: true,
+};
+
+export function normalizeSchoolAdminPermissions(raw: unknown): SchoolAdminPermissions {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    manage_codes: Boolean(obj.manage_codes),
+    manage_recovery: Boolean(obj.manage_recovery),
+    manage_teachers: Boolean(obj.manage_teachers),
+    manage_students: Boolean(obj.manage_students),
+    manage_structure: Boolean(obj.manage_structure),
+    manage_sections: Boolean(obj.manage_sections),
+    view_tasks: Boolean(obj.view_tasks),
+    view_audit: Boolean(obj.view_audit),
+  };
+}
+
+export function safeContentUrl(raw: string | null | undefined): string | null {
+  const val = String(raw ?? '').trim();
+  if (!val) return null;
+  if (val.startsWith('/api/media/') && !val.includes('..')) {
+    return val;
+  }
+  try {
+    const parsed = new URL(val);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function slugifySectionTitle(title: string): string {
+  const cleaned = String(title ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .slice(0, 60);
+  return cleaned || `section-${crypto.randomBytes(3).toString('hex')}`;
+}

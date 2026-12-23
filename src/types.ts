@@ -1,4 +1,73 @@
 export type UserRole = 'admin' | 'teacher' | 'student';
+export type PrincipalType = 'sysadmin' | 'school_admin' | 'teacher' | 'student';
+
+export interface SchoolAdminPermissions {
+  manage_codes: boolean;
+  manage_recovery: boolean;
+  manage_teachers: boolean;
+  manage_students: boolean;
+  manage_structure: boolean;
+  manage_sections: boolean;
+  view_tasks: boolean;
+  view_audit: boolean;
+}
+
+export interface SchoolAdminAccount {
+  id: string;
+  username: string;
+  full_name: string;
+  permissions: SchoolAdminPermissions;
+  status: 'active' | 'suspended';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CustomSection {
+  id: string;
+  slug: string;
+  title: string;
+  description: string | null;
+  icon_key: string;
+  sort_order: number;
+  is_visible: number;
+  view_scope: 'all' | 'teachers' | 'students' | 'admins' | 'classes';
+  allowed_class_ids: string[];
+  edit_scope: 'sysadmin' | 'school_admin' | 'teachers';
+  can_edit: boolean;
+  pages_count?: number;
+  blocks_count?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SectionPage {
+  id: string;
+  section_id: string;
+  parent_page_id: string | null;
+  title: string;
+  summary: string | null;
+  sort_order: number;
+  is_visible: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SectionBlock {
+  id: string;
+  section_id: string;
+  page_id: string | null;
+  block_type: 'text' | 'image' | 'link' | 'file';
+  title: string | null;
+  body: string | null;
+  url: string | null;
+  file_id: string | null;
+  file_name?: string | null;
+  file_mime?: string | null;
+  sort_order: number;
+  is_visible: number;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface ClassItem {
   id: string;
@@ -18,11 +87,15 @@ export interface SubjectItem {
 export interface AuthUser {
   id: string;
   role: UserRole;
+  principal_type: PrincipalType;
+  principal_id: string;
+  username?: string | null;
   full_name: string;
   identifier: string | null;
   class_id: string | null;
   active_class_id: string | null;
   remember_me: boolean;
+  permissions?: SchoolAdminPermissions | null;
   needs_name_setup?: boolean;
   is_all_classes?: boolean;
   classes: ClassItem[];

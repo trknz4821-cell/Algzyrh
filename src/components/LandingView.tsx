@@ -1,10 +1,10 @@
-import { ArrowLeft, GraduationCap, Users } from 'lucide-react';
+import { ArrowLeft, GraduationCap, ShieldCheck, Users } from 'lucide-react';
 import { BrandMark, ThemeToggleButton } from './Ui';
 
 interface LandingViewProps {
   schoolName: string;
   schoolSubtitle: string;
-  onSelectPortal: (role: 'teacher' | 'student' | 'admin') => void;
+  onSelectPortal: (role: 'teacher' | 'student' | 'admin' | 'sysadmin') => void;
 }
 
 export function LandingView({ schoolName, schoolSubtitle, onSelectPortal }: LandingViewProps) {
@@ -23,7 +23,7 @@ export function LandingView({ schoolName, schoolSubtitle, onSelectPortal }: Land
               onClick={() => onSelectPortal('admin')}
               className="text-sm font-medium text-[#52606D] dark:text-[#93A1B1] hover:text-[#0B6B53] dark:hover:text-[#22A07E] transition-colors cursor-pointer whitespace-nowrap"
             >
-              بوابة الإدارة
+              دخول إدارة المدرسة
             </button>
             <ThemeToggleButton />
           </div>
@@ -83,10 +83,19 @@ export function LandingView({ schoolName, schoolSubtitle, onSelectPortal }: Land
       </main>
 
       <footer className="border-t border-[#DCE2E8] dark:border-[#23303F] bg-white dark:bg-[#0E141B] safe-pb">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4 text-center text-xs text-[#616E7C] dark:text-[#8899A8]">
-          © {new Date().getFullYear()} {schoolName} — {schoolSubtitle}
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#616E7C] dark:text-[#8899A8]">
+          <span>© {new Date().getFullYear()} {schoolName} — {schoolSubtitle}</span>
+          <button
+            type="button"
+            onClick={() => onSelectPortal('sysadmin')}
+            className="inline-flex items-center gap-1.5 text-[#52606D] dark:text-[#93A1B1] hover:text-[#1D4ED8] dark:hover:text-[#60A5FA] transition-colors cursor-pointer"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>دخول مدير النظام</span>
+          </button>
         </div>
       </footer>
     </div>
   );
 }
+

@@ -252,15 +252,20 @@ export function AudioRecorder({ allowRerecord, onUploaded, classId, subjectId }:
       {previewUrl && !recording && (
         <div className="space-y-4 pt-2 border-t border-[#DCE2E8] dark:border-[#23303F]">
           <audio controls src={previewUrl} className="w-full" preload="metadata" />
-          <div className="flex flex-wrap items-center justify-end gap-2.5">
-            <Button variant="secondary" onClick={() => handleUpload(true)} disabled={uploading}>
-              <UploadCloud className="w-4 h-4" />
-              <span>حفظ كمسودة</span>
-            </Button>
-            <Button onClick={() => handleUpload(false)} disabled={uploading}>
-              <Send className="w-4 h-4" />
-              <span>{uploading ? 'جارٍ الرفع...' : 'إرسال للأستاذ'}</span>
-            </Button>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <p className="text-[11px] text-[#616E7C] dark:text-[#8899A8]">
+              عند الإرسال النهائي سيتم اعتماد «تم التسميع» ولا يمكن إعادة التسجيل بعد ذلك.
+            </p>
+            <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+              <Button variant="secondary" onClick={() => handleUpload(true)} disabled={uploading}>
+                <UploadCloud className="w-4 h-4" />
+                <span>حفظ كمسودة</span>
+              </Button>
+              <Button onClick={() => handleUpload(false)} disabled={uploading}>
+                <Send className="w-4 h-4" />
+                <span>{uploading ? 'جارٍ الرفع...' : 'إرسال وإتمام التسميع'}</span>
+              </Button>
+            </div>
           </div>
         </div>
       )}

@@ -1,0 +1,17 @@
+{
+  "filename": "aljazirah-manual-2026-12-23_20-27-08-941.db",
+  "reason": "manual",
+  "note": "نسخة احتياطية بعد ربط الرمزين 90024 و89730 باسمي تركي محمد العزي وفهد غازي البقمي",
+  "created_at": "2026-12-23T20:27:08.941Z",
+  "size_bytes": 782336,
+  "counts": {
+    "students": 211,
+    "named_students": 2,
+    "teachers": 101,
+    "codes": 602,
+    "sections": 3,
+    "exams": 0,
+    "assignments": 0,
+    "recitations": 0
+  }
+}

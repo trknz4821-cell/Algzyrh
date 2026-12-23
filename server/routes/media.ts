@@ -5,6 +5,7 @@ import express, { Router } from 'express';
 import { type AuthedRequest, requireAuth } from '../auth';
 import { baseMime, hasAllowedAttachmentMime, hasAllowedAudioMime, sanitizeFilename } from '../core';
 import { ATTACHMENTS_DIR, RECORDINGS_DIR, db, nowIso } from '../db';
+import { canViewSection } from './sections';
 
 export const mediaRouter = Router();
 
@@ -194,6 +195,19 @@ mediaRouter.get('/:id', requireAuth, (req: AuthedRequest, res) => {
         )
         .get(meta.id, user.class_id ?? '');
       if (assignedAttachment || examImg) allowed = true;
+    }
+  }
+
+  if (!allowed && meta.kind !== 'recitation_audio') {
+    const linkedSections = db
+      .prepare(
+        `SELECT cs.* FROM section_blocks sb
+         JOIN custom_sections cs ON cs.id = sb.section_id
+         WHERE sb.file_id = ? AND sb.is_visible = 1`
+      )
+      .all(meta.id) as unknown as Parameters<typeof canViewSection>[1][];
+    if (linkedSections.some((sec) => canViewSection(user, sec))) {
+      allowed = true;
     }
   }
 
